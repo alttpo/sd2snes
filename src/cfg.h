@@ -143,6 +143,9 @@ void cfg_buttons_bits2string(uint16_t bits, char *out);
 uint16_t cfg_buttons_string2bits(char *str);
 
 uint8_t cfg_is_msu1_autosave_enabled(void);
+uint8_t cfg_is_autosave_enabled(void);
+void cfg_set_autosave_override(int8_t enable);
+int8_t cfg_get_autosave_override(void);
 
 int cfg_get_stringvalue(const char *key, char *target, size_t count);
 

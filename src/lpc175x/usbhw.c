@@ -847,6 +847,32 @@ isr_end:
   return;
 }
 
+/*
+ *  Check whether an OUT endpoint holds a received packet that has not been
+ *  read with USB_ReadEP yet. A packet left unread keeps its buffer full, so
+ *  the host is NAKed until it is read: this is the OUT flow control.
+ *  Call from the USB IRQ or with the USB IRQ disabled.
+ */
+
+uint32_t USB_OutPending (uint32_t EPNum) {
+  uint32_t adr = EPAdr(EPNum & 0x0F);
+  WrCmd(CMD_SEL_EP(adr));
+  return RdCmdDat(DAT_SEL_EP(adr)) & (EP_SEL_F | EP_SEL_B_1_FULL | EP_SEL_B_2_FULL);
+}
+
+/*
+ *  Re-enable reception on an OUT endpoint after a held packet was read.
+ *  Nothing to do on LPC: reading the packet frees the buffer.
+ */
+
+void USB_OutArm (uint32_t EPNum) {
+  (void)EPNum;
+}
+
+uint32_t USB_IRQEnabled (void) {
+  return (NVIC->ISER[((uint32_t)USB_IRQn) >> 5] >> (((uint32_t)USB_IRQn) & 0x1F)) & 1;
+}
+
 char Endpoint_IsINReady(void) {
   uint8_t SelEP_Data;
 

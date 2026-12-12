@@ -170,6 +170,7 @@ uint8_t get_snes_reset(void);
 uint8_t get_snes_reset_state(void);
 uint8_t snes_reset_loop(void);
 uint8_t snes_main_loop(void);
+void autosave_mark_saved(void);
 uint8_t menu_main_loop(void);
 void get_selected_name(uint8_t* lfn);
 void snes_bootprint(int line, void* fmt, ...);

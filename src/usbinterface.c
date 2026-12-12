@@ -49,6 +49,7 @@
 #include "cdcuser.h"
 #include "cheat.h"
 #include "yaml.h"
+#include "usbproto2.h"
 
 static inline void __DMB2(void) { asm volatile ("dmb" ::: "memory"); }
 
@@ -124,7 +125,8 @@ enum usbint_server_stream_state_e { FOREACH_SERVER_STREAM_STATE(GENERATE_ENUM) }
   OP(USBINT_SERVER_OPCODE_STREAM)               \
   OP(USBINT_SERVER_OPCODE_TIME)                 \
                                                 \
-  OP(USBINT_SERVER_OPCODE_RESPONSE)
+  OP(USBINT_SERVER_OPCODE_RESPONSE)             \
+  OP(USBINT_SERVER_OPCODE_PROTO2)
 enum usbint_server_opcode_e { FOREACH_SERVER_OPCODE(GENERATE_ENUM) };
 #ifdef DEBUG_USB
 static const char *usbint_server_opcode_s[] = { FOREACH_SERVER_OPCODE(GENERATE_STRING) };
@@ -160,6 +162,15 @@ volatile enum usbint_server_stream_state_e stream_state;
 static int reset_state = 0;
 volatile static int cmdDat = 0;
 volatile static unsigned connected = 0;
+
+// reset handling: requests come from the USB IRQ (BREAK, DTR drop, bus reset)
+// and are carried out by usbint_check_connect in the main loop
+static volatile uint8_t reset_requested = 0;
+static volatile uint32_t reset_generation = 0;
+
+// per-transfer byte counters of the legacy data phases
+static uint32_t recv_count = 0;
+static int dat_count = 0;
 
 struct usbint_server_info_t {
   enum usbint_server_opcode_e opcode;
@@ -204,6 +215,64 @@ extern cfg_t CFG;
 // reset
 void usbint_set_state(unsigned open) {
     connected = open;
+    // closing the port ends any session, even if it is reopened before the
+    // main loop notices
+    if (!open) reset_requested = 1;
+}
+
+void usbint_request_reset(void) {
+    reset_requested = 1;
+}
+
+int usbint_reset_pending(void) {
+    return reset_requested;
+}
+
+// Return the whole USB interface to its initial state: legacy protocol idle
+// with empty buffers, v2 session ended. Main loop context only.
+static void usbint_reset_all(void) {
+    USB_DisableIRQ();
+
+    // legacy protocol
+    server_state = USBINT_SERVER_STATE_IDLE;
+    stream_state = USBINT_SERVER_STREAM_STATE_IDLE;
+    memset((void *)&server_info, 0, sizeof(server_info));
+    server_info.cmd_size = USB_BLOCK_SIZE;
+    server_info.block_size = USB_BLOCK_SIZE;
+    cmdDat = 0;
+    recv_buffer_offset = 0;
+    recv_count = 0;
+    dat_count = 0;
+    fiCont = 0;
+    // both are no-ops on objects that are not open
+    f_close(&fh);
+    f_closedir(&dh);
+
+    // v2 protocol and the CDC stream/legacy IN state
+    usbproto2_reset();
+    CDC_StreamMode(0);
+
+    reset_requested = 0;
+    reset_generation++;
+
+    PRINT_FUNCTION();
+    PRINT_MSG("[rset]");
+    PRINT_END();
+
+    USB_EnableIRQ();
+    // let in any data the host sent while the reset was pending
+    CDC_Poll();
+}
+
+// Enter v2 stream mode in response to the escape command.
+static void usbint_enter_proto2(const uint8_t *nonce) {
+    USB_DisableIRQ();
+    server_state = USBINT_SERVER_STATE_IDLE;
+    cmdDat = 0;
+    recv_buffer_offset = 0;
+    CDC_StreamMode(1);
+    USB_EnableIRQ();
+    usbproto2_start(nonce);
 }
 
 // TODO: New Design
@@ -270,7 +339,6 @@ void usbint_recv_flit(const unsigned char *in, int length) {
 }
 
 void usbint_recv_block(void) {
-    static uint32_t count = 0;
 
     // check header
     if (!cmdDat) {
@@ -298,16 +366,16 @@ void usbint_recv_block(void) {
 
         if (server_info.space == USBINT_SERVER_SPACE_FILE) {
             UINT bytesRecv = 0;
-            server_info.error |= f_lseek(&fh, count);
+            server_info.error |= f_lseek(&fh, recv_count);
             do {
                 UINT bytesWritten = 0;
-                UINT remainingBytes = min(server_info.block_size - bytesRecv, server_info.size - count);
+                UINT remainingBytes = min(server_info.block_size - bytesRecv, server_info.size - recv_count);
                 //UINT remainingBytes = server_info.block_size - bytesRecv;
                 server_info.error |= f_write(&fh, recv_buffer + bytesRecv, remainingBytes, &bytesWritten);
                 bytesRecv += bytesWritten;
                 //server_info.offset += bytesWritten;
-                count += bytesWritten;
-            } while (bytesRecv != server_info.block_size && count < server_info.size);
+                recv_count += bytesWritten;
+            } while (bytesRecv != server_info.block_size && recv_count < server_info.size);
         }
         else {
             // write SRAM or CONFIG
@@ -316,12 +384,12 @@ void usbint_recv_block(void) {
             do {
                 UINT bytesWritten = 0;
                 if (server_info.space == USBINT_SERVER_SPACE_SNES) {
-                    UINT remainingBytes = min(server_info.block_size - blockBytesWritten, server_info.size - count);
-                    bytesWritten = sram_writeblock(recv_buffer + blockBytesWritten, server_info.offset + count, remainingBytes);
+                    UINT remainingBytes = min(server_info.block_size - blockBytesWritten, server_info.size - recv_count);
+                    bytesWritten = sram_writeblock(recv_buffer + blockBytesWritten, server_info.offset + recv_count, remainingBytes);
                 }
                 else if (server_info.space == USBINT_SERVER_SPACE_CMD) {
-                    UINT remainingBytes = min(server_info.block_size - blockBytesWritten, server_info.size - count);
-                    bytesWritten = snescmd_writeblock(recv_buffer + blockBytesWritten, server_info.offset + count, remainingBytes);
+                    UINT remainingBytes = min(server_info.block_size - blockBytesWritten, server_info.size - recv_count);
+                    bytesWritten = snescmd_writeblock(recv_buffer + blockBytesWritten, server_info.offset + recv_count, remainingBytes);
                 }
                 else {
                     uint8_t group = server_info.size & 0xFF;
@@ -333,10 +401,10 @@ void usbint_recv_block(void) {
                     server_info.size = 1; // reset size/group-valid field
                 }
                 blockBytesWritten += bytesWritten;
-                count += bytesWritten;
+                recv_count += bytesWritten;
 
                 // generate next offset and size
-                if (server_info.opcode == USBINT_SERVER_OPCODE_VPUT && count == server_info.size) {
+                if (server_info.opcode == USBINT_SERVER_OPCODE_VPUT && recv_count == server_info.size) {
                     while (server_info.vector_count < 8) {
                         server_info.vector_count++;
                         //PRINT_MSG("[ next]");
@@ -349,17 +417,17 @@ void usbint_recv_block(void) {
                             server_info.offset |= cmd_buffer[34 + server_info.vector_count * 4]; server_info.offset <<= 8;
                             server_info.offset |= cmd_buffer[35 + server_info.vector_count * 4]; server_info.offset <<= 0;
 
-                            count = 0;
+                            recv_count = 0;
                             break;
                         }
                     }
                 }
-            } while (blockBytesWritten != server_info.block_size && count < server_info.size);
+            } while (blockBytesWritten != server_info.block_size && recv_count < server_info.size);
             // FIXME: figure out how to copy recv_buffer somewhere
-            //count += USB_BLOCK_SIZE;
+            //recv_count += USB_BLOCK_SIZE;
         }
 
-        if (count >= server_info.size) {
+        if (recv_count >= server_info.size) {
             if (server_info.space == USBINT_SERVER_SPACE_FILE) {
                 f_close(&fh);
             }
@@ -369,7 +437,7 @@ void usbint_recv_block(void) {
             server_info.cmd_size = USB_BLOCK_SIZE;
             server_info.block_size = USB_BLOCK_SIZE;
             cmdDat = 0;
-            count = 0;
+            recv_count = 0;
 
             // unlock any sram transfer lock
             //PRINT_STATE(server_state);
@@ -380,19 +448,23 @@ void usbint_recv_block(void) {
             }
             //PRINT_STATE(server_state);
 
-            //PRINT_DAT((int)count, (int)server_info.size);
+            //PRINT_DAT((int)recv_count, (int)server_info.size);
 
             //PRINT_END();
         }
 
    }
-
 }
 
 // send a block
 void usbint_send_block(int blockSize) {
+    uint32_t generation = reset_generation;
     // FIXME: don't need to double buffer anymore if using interrupt
-    while(CDC_block_send((unsigned char*)send_buffer[send_buffer_index], blockSize) == -1) { usbint_check_connect(); }
+    while(CDC_block_send((unsigned char*)send_buffer[send_buffer_index], blockSize) == -1) {
+        usbint_check_connect();
+        // a reset abandons the transfer this block belongs to
+        if (generation != reset_generation) return;
+    }
     send_buffer_index = (send_buffer_index + 1) & 0x1;
 }
 
@@ -413,11 +485,6 @@ void usbint_check_connect(void) {
     static unsigned connected_prev = 0;
 
     if (connected_prev ^ connected) {
-        if (!connected) {
-            server_state = USBINT_SERVER_STATE_IDLE;
-            server_info.data_ready = 0;
-            cmdDat = 0;
-        }
         //set_usb_status(connected ? USB_SNES_STATUS_SET_CONNECTED : USB_SNES_STATUS_CLR_CONNECTED);
 
         PRINT_FUNCTION();
@@ -426,6 +493,15 @@ void usbint_check_connect(void) {
 
         connected_prev = connected;
     }
+
+    // The v2 handler aborts its current operation when it sees the request
+    // and the reset is done once it has returned.
+    if (reset_requested && !usbproto2_busy()) {
+        usbint_reset_all();
+    }
+
+    // read OUT packets that were held while the server was busy
+    CDC_Poll();
 }
 
 // top level state machine
@@ -433,6 +509,13 @@ int usbint_handler(void) {
     int ret = 0;
 
     usbint_check_connect();
+
+    if (usbproto2_active()) {
+        usbproto2_service();
+        // complete an exit or a reset requested during the service
+        usbint_check_connect();
+        return 0;
+    }
 
     switch(server_state) {
             case USBINT_SERVER_STATE_HANDLE_CMD: ret = usbint_handler_cmd(); break;
@@ -466,6 +549,12 @@ int usbint_handler_cmd(void) {
 
     server_info.offset = 0;
     server_info.error = 0;
+
+    // escape to the v2 protocol: no legacy response, the reply is a v2 hello
+    if (server_info.opcode == USBINT_SERVER_OPCODE_PROTO2) {
+        usbint_enter_proto2((const uint8_t *)cmd_buffer + 8);
+        return 0;
+    }
 
     memset((unsigned char *)send_buffer[send_buffer_index], 0, USB_BLOCK_SIZE);
 
@@ -778,7 +867,6 @@ int usbint_handler_cmd(void) {
 
 int usbint_handler_dat(void) {
     int ret = 0;
-    static int count = 0;
     int bytesSent = 0;
     int streamEnd = 0;
 
@@ -788,16 +876,16 @@ int usbint_handler_dat(void) {
     case USBINT_SERVER_OPCODE_VGET:
     case USBINT_SERVER_OPCODE_GET: {
         if (server_info.space == USBINT_SERVER_SPACE_FILE) {
-            server_info.error |= f_lseek(&fh, server_info.offset + count);
+            server_info.error |= f_lseek(&fh, server_info.offset + dat_count);
             do {
                 UINT bytesRead = 0;
                 server_info.error |= f_read(&fh, (unsigned char *)send_buffer[send_buffer_index] + bytesSent, server_info.block_size - bytesSent, &bytesRead);
                 bytesSent += bytesRead;
-                count += bytesRead;
-            } while (bytesSent != server_info.block_size && count < server_info.size);
+                dat_count += bytesRead;
+            } while (bytesSent != server_info.block_size && dat_count < server_info.size);
 
             // close file
-            if (count >= server_info.size) {
+            if (dat_count >= server_info.size) {
                 f_close(&fh);
             }
         }
@@ -805,16 +893,16 @@ int usbint_handler_dat(void) {
             //PRINT_MSG("[dat]")
             do {
                 UINT bytesRead = 0;
-                UINT remainingBytes = min(server_info.block_size - bytesSent, server_info.size - count);
+                UINT remainingBytes = min(server_info.block_size - bytesSent, server_info.size - dat_count);
 
                 if (server_info.space == USBINT_SERVER_SPACE_SNES) {
-                    bytesRead = sram_readblock((uint8_t *)send_buffer[send_buffer_index] + bytesSent, server_info.offset + count, remainingBytes);
+                    bytesRead = sram_readblock((uint8_t *)send_buffer[send_buffer_index] + bytesSent, server_info.offset + dat_count, remainingBytes);
                 }
                 else if (server_info.space == USBINT_SERVER_SPACE_MSU) {
-                    bytesRead = msu_readblock((uint8_t *)send_buffer[send_buffer_index] + bytesSent, server_info.offset + count, remainingBytes);
+                    bytesRead = msu_readblock((uint8_t *)send_buffer[send_buffer_index] + bytesSent, server_info.offset + dat_count, remainingBytes);
                 }
                 else if (server_info.space == USBINT_SERVER_SPACE_CMD) {
-                    bytesRead = snescmd_readblock((uint8_t *)send_buffer[send_buffer_index] + bytesSent, server_info.offset + count, remainingBytes);
+                    bytesRead = snescmd_readblock((uint8_t *)send_buffer[send_buffer_index] + bytesSent, server_info.offset + dat_count, remainingBytes);
                 }
                 else {
                     // config
@@ -827,10 +915,10 @@ int usbint_handler_dat(void) {
                     server_info.size = 1; // reset size/group-valid field
                 }
                 bytesSent += bytesRead;
-                count += bytesRead;
+                dat_count += bytesRead;
 
                 // generate next offset and size
-                if (server_info.opcode == USBINT_SERVER_OPCODE_VGET && count == server_info.size) {
+                if (server_info.opcode == USBINT_SERVER_OPCODE_VGET && dat_count == server_info.size) {
                     while (server_info.vector_count < 8) {
                         server_info.vector_count++;
 
@@ -842,12 +930,12 @@ int usbint_handler_dat(void) {
                             server_info.offset |= cmd_buffer[34 + server_info.vector_count * 4]; server_info.offset <<= 8;
                             server_info.offset |= cmd_buffer[35 + server_info.vector_count * 4]; server_info.offset <<= 0;
 
-                            count = 0;
+                            dat_count = 0;
                             break;
                         }
                     }
                 }
-            } while (bytesSent != server_info.block_size && count < server_info.size);
+            } while (bytesSent != server_info.block_size && dat_count < server_info.size);
         }
 
         break;
@@ -861,7 +949,7 @@ int usbint_handler_dat(void) {
             /* Read the next entry */
             if (server_info.error || (!fiContPrev && f_readdir(&dh, &fi) != FR_OK)) {
                 send_buffer[send_buffer_index][bytesSent++] = 0xFF;
-                count = 1; // signal done
+                dat_count = 1; // signal done
                 f_closedir(&dh);
                 break;
             }
@@ -869,7 +957,7 @@ int usbint_handler_dat(void) {
             /* Abort if none was found */
             if (!fi.fname[0]) {
                 send_buffer[send_buffer_index][bytesSent++] = 0xFF;
-                count = 1; // signal done
+                dat_count = 1; // signal done
                 f_closedir(&dh);
                 break;
             }
@@ -909,7 +997,7 @@ int usbint_handler_dat(void) {
         // perform stream operation
 
         if (stream_state == USBINT_SERVER_STREAM_STATE_INIT) {
-            count = 0;
+            dat_count = 0;
 
             // don't reset the head pointer on burst reads.  it may try and read out the entire buffer which is ok.  that data should be discarded.
             if (!(server_info.flags & USBINT_SERVER_FLAGS_STREAMBURST) || preload_count == 0) head_pointer = get_msu_pointer() & 0xFFFF;
@@ -924,7 +1012,7 @@ int usbint_handler_dat(void) {
         }
 
         // check preload
-        if ((count % 8 == 0) && (preload_count < 0x50000)) {
+        if ((dat_count % 8 == 0) && (preload_count < 0x50000)) {
             UINT bytesRead = 0;
 
             // send state
@@ -952,7 +1040,7 @@ int usbint_handler_dat(void) {
             if (head_pointer >= 0x7800) head_pointer = (head_pointer + 0x800) & 0x7FFF;
         }
 
-        count++;
+        dat_count++;
 
         // Fill remaining part of the buffer with NOPs.
         // FIXME: if we do DMA compression we need to handled odd counts (probably add byte padding)
@@ -971,7 +1059,7 @@ int usbint_handler_dat(void) {
     }
 
     if (server_state != USBINT_SERVER_STATE_HANDLE_STREAM) {
-        if (count >= server_info.size) {
+        if (dat_count >= server_info.size) {
             // clear out any remaining portion of the buffer
             memset((unsigned char *)send_buffer[send_buffer_index] + bytesSent, 0x00, server_info.block_size - bytesSent);
         }
@@ -983,7 +1071,7 @@ int usbint_handler_dat(void) {
         enum usbint_server_state_e old_server_state = server_state;
 
         if (server_state != USBINT_SERVER_STATE_HANDLE_STREAM || ((server_info.flags & USBINT_SERVER_FLAGS_STREAMBURST) && streamEnd)) {
-            if (count >= server_info.size || server_state == USBINT_SERVER_STATE_HANDLE_STREAM) {
+            if (dat_count >= server_info.size || server_state == USBINT_SERVER_STATE_HANDLE_STREAM) {
                 //PRINT_FUNCTION();
                 //PRINT_MSG("[ldat]")
 
@@ -992,9 +1080,9 @@ int usbint_handler_dat(void) {
                 server_state = USBINT_SERVER_STATE_IDLE;
                 //PRINT_STATE(server_state);
 
-                //PRINT_DAT((int)count, (int)server_info.size);
+                //PRINT_DAT((int)dat_count, (int)server_info.size);
 
-                count = 0;
+                dat_count = 0;
 
                 //PRINT_END();
             }

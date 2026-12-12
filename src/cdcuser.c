@@ -45,6 +45,42 @@ volatile uint8_t  cdc_bulkIN_ZLP      = 0;
 
 volatile uint8_t  cdc_bulkOUT_occupied = 0;
 
+/*----------------------------------------------------------------------------
+  Stream mode (USB protocol v2, see USB_PROTOCOL_V2.md)
+
+  In stream mode the bulk endpoints carry a plain byte stream. The USB IRQ
+  only moves bytes: OUT packets go into cdc_rx_ring, IN packets are taken
+  from cdc_tx_ring. The main loop consumes and produces with CDC_RxRead and
+  CDC_TxWrite. Both rings are single-producer/single-consumer.
+
+  OUT flow control: a packet that cannot be accepted yet is left unread in
+  the endpoint (USB_OutPending), which NAKs the host until cdc_rx_pump reads
+  it. This applies in all modes: stream mode holds packets while the ring is
+  full, legacy mode while the legacy server is busy, and every mode while a
+  reset is pending. Received data is never dropped, except while a BREAK is
+  held (cdc_discard).
+ *---------------------------------------------------------------------------*/
+#define CDC_RX_RING_SIZE (512)           /* power of 2 */
+#define CDC_TX_RING_SIZE (1024)          /* power of 2 */
+
+/* the rings live in AHB RAM (NOLOAD: contents are undefined until reset) */
+static uint8_t           cdc_rx_ring[CDC_RX_RING_SIZE] IN_AHBRAM;
+static volatile uint32_t cdc_rx_head = 0;   /* written by the USB IRQ */
+static volatile uint32_t cdc_rx_tail = 0;   /* written by the main loop */
+
+static uint8_t           cdc_tx_ring[CDC_TX_RING_SIZE] IN_AHBRAM;
+static volatile uint32_t cdc_tx_head = 0;   /* written by the main loop */
+static volatile uint32_t cdc_tx_tail = 0;   /* written by the USB IRQ */
+static uint32_t          cdc_tx_pkt[USB_CDC_BUFINSIZE / 4] IN_AHBRAM;
+
+static volatile uint8_t  cdc_tx_busy  = 0;  /* an IN packet is in flight */
+static volatile uint8_t  cdc_tx_zlp   = 0;  /* last packet was full size */
+static volatile uint8_t  cdc_tx_flush = 0;  /* partial packets may be sent */
+
+static volatile uint8_t  cdc_stream  = 0;   /* stream mode active */
+static volatile uint8_t  cdc_discard = 0;   /* BREAK held: drop OUT data */
+static volatile uint8_t  cdc_rx_held = 0;   /* an OUT packet was left unread */
+
 CDC_LINE_CODING CDC_LineCoding  = {9600, 0, 0, 8};
 unsigned short  CDC_SerialState = 0x0000;
 unsigned short  CDC_DepInEmpty  = 1;                   // Data IN EP is empty
@@ -77,6 +113,9 @@ typedef struct __CDC_BUF_T {
 } CDC_BUF_T;
 
 CDC_BUF_T  CDC_OutBuf;                                 // buffer for all CDC Out data
+
+static void cdc_rx_pump(void);
+static void cdc_tx_try(void);
 
 /*----------------------------------------------------------------------------
   read data from CDC_OutBuf
@@ -262,6 +301,8 @@ uint32_t CDC_SetControlLineState (unsigned short wControlSignalBitmap) {
 
   // init USB state
   if ((wControlSignalBitmap ^ prev) & 0x1) {
+    // a port open/close also ends a BREAK the host may have left asserted
+    cdc_discard = 0;
     usbint_set_state(wControlSignalBitmap & 0x1);
   }
 
@@ -280,9 +321,17 @@ uint32_t CDC_SetControlLineState (unsigned short wControlSignalBitmap) {
   Return Value: 1 - Success, 0 - Error
  *---------------------------------------------------------------------------*/
 uint32_t CDC_SendBreak (unsigned short wDurationOfBreak) {
-
-  /* ... add code to handle request */
-  printf("break: %04x\n",wDurationOfBreak);
+  /* BREAK resets the whole USB interface (legacy and v2 protocol state).
+     While the break is held, all received data is discarded; after it ends,
+     received data is held (NAKed) until the main loop has done the reset. */
+  if (wDurationOfBreak == 0xFFFF) {
+    cdc_discard = 1;
+    usbint_request_reset();
+  } else if (wDurationOfBreak == 0x0000) {
+    cdc_discard = 0;
+  } else {
+    usbint_request_reset();
+  }
   return (1);
 }
 
@@ -295,6 +344,10 @@ void CDC_block_conf (void) {
   cdc_bulkIN_occupied = 0;
   cdc_bulkIN_ZLP      = 0;
 
+  /* the endpoints were just (re)configured: nothing is in flight */
+  cdc_tx_busy = 0;
+  cdc_discard = 0;
+  usbint_request_reset();
 }
 
 
@@ -341,6 +394,13 @@ int CDC_BulkIn_occupied(void) {
 extern volatile enum usbint_server_state_e server_state;
 void CDC_BulkIn(void) {
   int numBytesSend;
+
+  if (cdc_stream) {
+    cdc_tx_busy = 0;
+    cdc_tx_try();
+    return;
+  }
+
   //    printf("called CDC_BulkIn\n");                                                     // split into packets
 
   // *interrupt
@@ -413,29 +473,7 @@ void CDC_BulkIn(void) {
   Return Value: none
  *---------------------------------------------------------------------------*/
 void CDC_BulkOut(void) {
-  int numBytesRead;
-
-  // get data from USB into intermediate buffer
-  if ( /*!cdc_bulkIN_occupied &&*/ !usbint_server_busy()) {
-    numBytesRead = USB_ReadEP(CDC_DEP_OUT, &BulkBufOut[0]);
-
-    // ... add code to check for overwrite
-
-    // store data in a buffer to transmit it over serial interface
-    // CDC_WrOutBuf ((char *)&BulkBufOut[0], &numBytesRead);
-    //	uart_putc(BulkBufOut[0]);
-
-  //saturnu
-  //append_usbbuffer(BulkBufOut, numBytesRead);
-
-    usbint_recv_flit(BulkBufOut, numBytesRead);
-//printf("Mörk %d\n", numBytesRead);
-
-
-  }
-  //CDC_NotificationIn ();
-
-  return;
+  cdc_rx_pump();
 }
 
 
@@ -479,4 +517,163 @@ void CDC_NotificationIn (void) {
 
   USB_WriteEP (CDC_CEP_IN, &NotificationBuf[0], 10);   // send notification
   return;
+}
+
+
+/*----------------------------------------------------------------------------
+  OUT data pump. Reads received packets while they can be accepted and leaves
+  the rest unread (the host is NAKed). Runs in the USB IRQ on every OUT event
+  and from CDC_Poll with the USB IRQ disabled.
+ *---------------------------------------------------------------------------*/
+static void cdc_rx_pump(void) {
+  uint32_t n, i, head;
+
+  while (USB_OutPending(CDC_DEP_OUT)) {
+    if (cdc_discard) {
+      USB_ReadEP(CDC_DEP_OUT, BulkBufOut);
+      continue;
+    }
+    // hold everything until the main loop has completed the reset
+    if (usbint_reset_pending()) break;
+
+    if (cdc_stream) {
+      head = cdc_rx_head;
+      if (CDC_RX_RING_SIZE - (head - cdc_rx_tail) < USB_CDC_BUFOUTSIZE) break;
+      n = USB_ReadEP(CDC_DEP_OUT, BulkBufOut);
+      for (i = 0; i < n; i++) {
+        cdc_rx_ring[(head + i) & (CDC_RX_RING_SIZE - 1)] = BulkBufOut[i];
+      }
+      cdc_rx_head = head + n;
+    } else {
+      if (usbint_server_busy()) break;
+      n = USB_ReadEP(CDC_DEP_OUT, BulkBufOut);
+      usbint_recv_flit(BulkBufOut, n);
+    }
+  }
+  cdc_rx_held = USB_OutPending(CDC_DEP_OUT) ? 1 : 0;
+  USB_OutArm(CDC_DEP_OUT);
+}
+
+/*----------------------------------------------------------------------------
+  IN data pump (stream mode). Sends the next packet if the endpoint is idle:
+  a full packet whenever 64 bytes are queued, a partial packet or the
+  terminating zero-length packet only when a flush was requested.
+  Runs in the USB IRQ on every IN event and with the USB IRQ disabled.
+ *---------------------------------------------------------------------------*/
+static void cdc_tx_try(void) {
+  uint32_t tail, avail, n, i;
+  uint8_t *pkt = (uint8_t *)cdc_tx_pkt;
+
+  if (!cdc_stream || cdc_tx_busy) return;
+
+  tail  = cdc_tx_tail;
+  avail = cdc_tx_head - tail;
+  if (avail >= USB_CDC_BUFINSIZE || (avail && cdc_tx_flush)) {
+    n = (avail < USB_CDC_BUFINSIZE) ? avail : USB_CDC_BUFINSIZE;
+    for (i = 0; i < n; i++) {
+      pkt[i] = cdc_tx_ring[(tail + i) & (CDC_TX_RING_SIZE - 1)];
+    }
+    cdc_tx_tail = tail + n;
+    cdc_tx_zlp  = (n == USB_CDC_BUFINSIZE);
+    cdc_tx_busy = 1;
+    USB_WriteEP(CDC_DEP_IN, pkt, n);
+  } else if (!avail && cdc_tx_flush) {
+    if (cdc_tx_zlp) {
+      // end the host's transfer after a full-size packet
+      cdc_tx_zlp  = 0;
+      cdc_tx_busy = 1;
+      USB_WriteEP(CDC_DEP_IN, pkt, 0);
+    } else {
+      cdc_tx_flush = 0;
+    }
+  }
+}
+
+/* Service the endpoints from the main loop: read held OUT packets that can be
+   accepted now and start an IN packet if one is due. Does nothing while the
+   USB IRQ is disabled by the legacy protocol code. */
+void CDC_Poll(void) {
+  if (!cdc_rx_held && !cdc_stream) return;
+  if (!USB_IRQEnabled()) return;
+  USB_DisableIRQ();
+  cdc_rx_pump();
+  cdc_tx_try();
+  USB_EnableIRQ();
+}
+
+/* Empty both stream rings. Call with the USB IRQ disabled. A packet already
+   in flight on the IN endpoint is not recalled. */
+void CDC_StreamReset(void) {
+  cdc_rx_head = cdc_rx_tail = 0;
+  cdc_tx_head = cdc_tx_tail = 0;
+  cdc_tx_zlp = 0;
+  cdc_tx_flush = 0;
+}
+
+/* Switch between legacy block mode and stream mode, and empty the rings.
+   Call with the USB IRQ disabled. An IN packet in flight is handed over to the
+   new mode so its completion is accounted for. */
+void CDC_StreamMode(uint8_t on) {
+  if (on && !cdc_stream) {
+    cdc_tx_busy = cdc_bulkIN_occupied;
+    cdc_bulkIN_occupied = 0;
+  } else if (!on && cdc_stream) {
+    cdc_bulkIN_occupied = cdc_tx_busy;
+    cdc_tx_busy = 0;
+  }
+  cdc_bulkIN_count = 0;
+  cdc_bulkIN_ZLP = 0;
+  CDC_StreamReset();
+  cdc_stream = on;
+}
+
+uint32_t CDC_RxAvail(void) {
+  return cdc_rx_head - cdc_rx_tail;
+}
+
+/* Read up to n received bytes; returns the number read. */
+uint32_t CDC_RxRead(uint8_t *dst, uint32_t n) {
+  uint32_t tail = cdc_rx_tail;
+  uint32_t avail = cdc_rx_head - tail;
+  uint32_t i;
+  if (n > avail) n = avail;
+  for (i = 0; i < n; i++) {
+    dst[i] = cdc_rx_ring[(tail + i) & (CDC_RX_RING_SIZE - 1)];
+  }
+  cdc_rx_tail = tail + n;
+  return n;
+}
+
+uint32_t CDC_TxFree(void) {
+  return CDC_TX_RING_SIZE - (cdc_tx_head - cdc_tx_tail);
+}
+
+uint32_t CDC_TxSize(void) {
+  return CDC_TX_RING_SIZE;
+}
+
+/* Queue up to n bytes for sending; returns the number queued. */
+uint32_t CDC_TxWrite(const uint8_t *src, uint32_t n) {
+  uint32_t head = cdc_tx_head;
+  uint32_t space = CDC_TX_RING_SIZE - (head - cdc_tx_tail);
+  uint32_t i;
+  if (n > space) n = space;
+  for (i = 0; i < n; i++) {
+    cdc_tx_ring[(head + i) & (CDC_TX_RING_SIZE - 1)] = src[i];
+  }
+  cdc_tx_head = head + n;
+  // start sending as soon as a full packet is queued
+  if (!cdc_tx_busy && (head + n - cdc_tx_tail) >= USB_CDC_BUFINSIZE) CDC_Poll();
+  return n;
+}
+
+/* Allow the queued bytes to go out in a partial packet. */
+void CDC_TxFlush(void) {
+  cdc_tx_flush = 1;
+  CDC_Poll();
+}
+
+/* Nothing queued and nothing in flight. */
+uint32_t CDC_TxIdle(void) {
+  return (cdc_tx_head == cdc_tx_tail) && !cdc_tx_busy;
 }

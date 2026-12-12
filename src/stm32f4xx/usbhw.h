@@ -158,4 +158,12 @@ extern void WrCmd (uint32_t cmd);
 
 extern char Endpoint_IsINReady(void);
 
+/* OUT flow control: a packet is "pending" from its arrival until USB_ReadEP
+   reads it. While a packet is pending the endpoint does not accept another
+   one (the host is NAKed). USB_OutArm re-enables reception after a held
+   packet was read (needed on STM32 only). Call with the USB IRQ disabled. */
+extern uint32_t USB_OutPending (uint32_t EPNum);
+extern void     USB_OutArm     (uint32_t EPNum);
+extern uint32_t USB_IRQEnabled (void);
+
 #endif  /* __USBHW_H__ */

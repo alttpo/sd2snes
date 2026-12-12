@@ -49,6 +49,18 @@ void CDC_block_init(uint8_t *buffer, uint32_t send_size);
 uint32_t CDC_block_send( uint8_t *buffer, uint32_t send_size );
 int CDC_BulkIn_occupied(void);
 
+/* main loop endpoint service and stream mode (USB protocol v2) */
+void     CDC_Poll       (void);
+void     CDC_StreamReset(void);
+void     CDC_StreamMode (uint8_t on);
+uint32_t CDC_RxAvail    (void);
+uint32_t CDC_RxRead     (uint8_t *dst, uint32_t n);
+uint32_t CDC_TxFree     (void);
+uint32_t CDC_TxSize     (void);
+uint32_t CDC_TxWrite    (const uint8_t *src, uint32_t n);
+void     CDC_TxFlush    (void);
+uint32_t CDC_TxIdle     (void);
+
 /* CDC Bulk Callback Functions */
 extern void CDC_BulkIn                   (void);
 extern void CDC_BulkIn_                   (void);

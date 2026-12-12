@@ -113,6 +113,10 @@ void usbint_recv_flit(const unsigned char *in, int length);
 void usbint_recv_block(void);
 void usbint_send_block(int blockSize);
 
+// reset requests (from the USB IRQ) and their status
+void usbint_request_reset(void);
+int usbint_reset_pending(void);
+
 // BUSY interface
 int usbint_server_busy(void);
 int usbint_server_dat(void);

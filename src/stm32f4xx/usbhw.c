@@ -48,6 +48,13 @@ USB_OTG_GRXSTSP_Typedef CurrentUSBPacketStatus;
 USB_EndPointState epout[USB_NUM_EP];
 uint32_t doeptsiz[USB_NUM_EP];
 
+/* OUT flow control (see USB_OutPending): bit n set = a packet for OUT EPn is
+   in epout[n].buff and has not been read yet */
+static volatile uint16_t epout_fresh = 0;
+/* bit n set = OUT EPn completed a transfer but was not re-armed because its
+   packet had not been read yet */
+static volatile uint16_t epout_arm_pending = 0;
+
 #if USB_DMA
 
 #pragma arm section zidata = "USB_RAM"
@@ -215,6 +222,9 @@ void USB_EnumDone(void) {
  */
 
 void USB_Reset (uint16_t max_size) {
+  epout_fresh = 0;
+  epout_arm_pending = 0;
+
   /* enable auto NAK for all endpoints (including unused) */
   for(int i = 0; i < 4; i++) {
     USB_OTG_FS_EP->OUT_Endpoint[i].DOEPCTL |= USB_OTG_DOEPCTL_SNAK;
@@ -401,6 +411,8 @@ void USB_ConfigEP (USB_ENDPOINT_DESCRIPTOR *pEPD) {
 
     doeptsiz[num] = USB_OTG_FS_EP->OUT_Endpoint[num].DOEPTSIZ = mpsiz
                                                               | USB_OTG_PKTCNT0(1);
+    epout_fresh &= ~(1 << num);
+    epout_arm_pending &= ~(1 << num);
   }
 }
 
@@ -532,6 +544,7 @@ uint32_t USB_ReadEP (uint32_t EPNum, uint8_t *pData) {
 
   DBG_USBHW printf("ReadEP ep=%ld, buff=%p, len=%d, data[0]=%02x\n", EPNum, epout[EPNum].buff, epout[EPNum].length, epout[EPNum].buff[0]);
   memcpy(pData, epout[EPNum].buff, epout[EPNum].length);
+  epout_fresh &= ~(1 << (EPNum & 0x0f));
   return epout[EPNum].length;
 }
 
@@ -901,6 +914,12 @@ printf("SETUP\n");
     }
 
     if(pktsts == STS_SETUP_COMP || pktsts == STS_XFER_COMP) {
+        /* hold off the host while the last packet is still unread;
+           USB_OutArm re-arms the endpoint once it has been read */
+        if(epnum != 0 && (epout_fresh & (1 << epnum))) {
+          epout_arm_pending |= (1 << epnum);
+          return;
+        }
         USB_OTG_FS_EP->OUT_Endpoint[epnum].DOEPTSIZ = doeptsiz[epnum];
         USB_OTG_FS_EP->OUT_Endpoint[epnum].DOEPCTL |= USB_OTG_DOEPCTL_CNAK | USB_OTG_DOEPCTL_EPENA;
         return;
@@ -913,6 +932,7 @@ printf("SETUP\n");
     } else if(pktsts == STS_DATA_UPDT) {
       USB_ReadPacket(epout[epnum].buff, otg_status.bcnt);
       epout[epnum].length = otg_status.bcnt;
+      epout_fresh |= (1 << epnum);
       DBG_USBHW printf("-> to EPOut[%d].buff\n", epnum);
       USB_P_EP[epnum](USB_EVT_OUT);
     }
@@ -1089,4 +1109,21 @@ isr_end:
    WriteEP already does that so no need to handle it here */
 char Endpoint_IsINReady(void) {
   return 1;
+}
+
+uint32_t USB_OutPending (uint32_t EPNum) {
+  return epout_fresh & (1 << (EPNum & 0x0f));
+}
+
+void USB_OutArm (uint32_t EPNum) {
+  EPNum &= 0x0f;
+  if((epout_arm_pending & (1 << EPNum)) && !(epout_fresh & (1 << EPNum))) {
+    epout_arm_pending &= ~(1 << EPNum);
+    USB_OTG_FS_EP->OUT_Endpoint[EPNum].DOEPTSIZ = doeptsiz[EPNum];
+    USB_OTG_FS_EP->OUT_Endpoint[EPNum].DOEPCTL |= USB_OTG_DOEPCTL_CNAK | USB_OTG_DOEPCTL_EPENA;
+  }
+}
+
+uint32_t USB_IRQEnabled (void) {
+  return (NVIC->ISER[((uint32_t)OTG_FS_IRQn) >> 5] >> (((uint32_t)OTG_FS_IRQn) & 0x1F)) & 1;
 }

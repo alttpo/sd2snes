@@ -34,6 +34,7 @@
 #include "usbhw.h"
 #include "cdcuser.h"
 #include "usbinterface.h"
+#include "usbproto2.h"
 
 int i;
 
@@ -129,6 +130,7 @@ int main(void) {
   fpga_init();
   firstboot = 1;
   while(1) {
+    usbproto2_set_game_active(0);
     snes_boot_configured = 0;
     while(get_cic_state() == CIC_FAIL) {
       rdyled(0);
@@ -469,6 +471,7 @@ int main(void) {
     /* clear SNES cmd */
     snes_set_mcu_cmd(0);
 
+    usbproto2_set_game_active(1);
     if(romprops.has_msu1) {
       while(!msu1_loop());
       prepare_reset();
