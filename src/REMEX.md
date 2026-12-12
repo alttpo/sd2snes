@@ -1,9 +1,9 @@
-# FXPAK USB protocol v2
+# Remex (Retro Memory Extensions) protocol
 
-Status: draft. Implemented in `usbproto2.c` (protocol) and `cdcuser.c` (stream transport); not yet
+Status: draft. Implemented in `remex.c` (protocol) and `cdcuser.c` (stream transport); not yet
 tested on hardware.
 
-v2 is a framed request/response protocol for the FXPAK's USB serial port (CDC ACM). It replaces the
+Remex is a framed request/response protocol for the FXPAK's USB serial port (CDC ACM). It replaces the
 legacy 512/64-byte block framing for memory access and adds:
 
 - pipelined requests whose responses come back in request order,
@@ -12,7 +12,7 @@ legacy 512/64-byte block framing for memory access and adds:
   the data unprompted on an out-of-band channel,
 - control over SRAM auto-save.
 
-v2 runs on the same CDC port as the legacy protocol. A session starts with an escape command sent in
+Remex runs on the same CDC port as the legacy protocol. A session starts with an escape command sent in
 legacy framing and ends with opcode `$00`, a CDC BREAK, or the port closing. The legacy protocol is
 unchanged and remains the default.
 
@@ -29,7 +29,7 @@ unchanged and remains the default.
 
 ### 2.1 Reset (CDC BREAK)
 
-A CDC `SEND_BREAK` request resets the whole USB interface, both legacy and v2 state, from any state.
+A CDC `SEND_BREAK` request resets the whole USB interface, both legacy and Remex state, from any state.
 It travels on the control endpoint, so a corrupt or misaligned data stream cannot block it.
 
 | `SEND_BREAK` `wValue` | Device action |
@@ -44,7 +44,7 @@ without the `$04` bit.
 
 Dropping DTR (closing the port) resets everything too, as it does today.
 
-### 2.2 Entering v2
+### 2.2 Entering Remex
 
 Host sequence:
 
@@ -53,7 +53,7 @@ Host sequence:
 3. Send the **escape block** (below), in legacy framing.
 4. Read and discard bytes until the hello frame (section 5, `$01`) with `seq = $FF` and the same
    nonce arrives. Time out after about 1 s.
-5. Send v2 requests, starting with `seq = $00`.
+5. Send Remex requests, starting with `seq = $00`.
 
 The host must not send anything between the escape block and the hello frame.
 
@@ -62,27 +62,27 @@ Escape block, exactly 512 bytes:
 | Offset | Size | Value |
 |---|---|---|
 | 0 | 4 | `'USBA'` |
-| 4 | 1 | `$10` (legacy opcode `USBINT_SERVER_OPCODE_PROTO2`) |
+| 4 | 1 | `$10` (legacy opcode `USBINT_SERVER_OPCODE_REMEX`) |
 | 5 | 1 | `$00` (space, ignored) |
 | 6 | 1 | `$00` (flags; must be 0) |
 | 7 | 1 | `$01` (requested protocol version) |
 | 8 | 4 | nonce `u32`, chosen at random by the host |
 | 12 | 500 | `$00` |
 
-The device does not send a legacy response to the escape block. Its reply is a v2 hello frame
+The device does not send a legacy response to the escape block. Its reply is a Remex hello frame
 (`op $01`, `seq $FF`) whose payload begins with the nonce.
 
-Detecting firmware without v2:
+Detecting firmware without Remex:
 
 | Observation | Meaning |
 |---|---|
-| `Break()` fails with "not supported" (Linux) | Firmware predates v2 (no break capability bit). Skip v2. |
+| `Break()` fails with "not supported" (Linux) | Firmware predates Remex (no break capability bit). Skip Remex. |
 | A legacy response block arrives: `'USBA'`, byte 4 = `$0F`, byte 5 ≠ 0 | Firmware rejected opcode `$10`. Use legacy. |
-| Timeout | Treat as no v2. Close and reopen the port (DTR reset) before using legacy. |
+| Timeout | Treat as no Remex. Close and reopen the port (DTR reset) before using legacy. |
 
-### 2.3 Leaving v2
+### 2.3 Leaving Remex
 
-Request `$00`. The device sends its `$00` response as the final v2 frame, resets all v2 state, and
+Request `$00`. The device sends its `$00` response as the final Remex frame, resets all Remex state, and
 returns to legacy mode. The host must not send anything after the `$00` request until it has
 received the `$00` response: bytes already in the device's receive buffer are discarded, but bytes
 still held in the USB endpoint would be read as legacy commands.
@@ -92,7 +92,7 @@ still held in the USB endpoint would be read as legacy commands.
 Every session end clears all of the following: `$00`, BREAK, DTR drop, USB bus reset or unplug,
 device power cycle, and a stalled host (section 11).
 
-- v2 receive and transmit buffers, parser state, and the expected request sequence number.
+- Remex receive and transmit buffers, parser state, and the expected request sequence number.
 - The out-of-band sequence number.
 - All region sets and all watchers.
 - The auto-save override (section 7). Auto-save returns to the config file's setting.
@@ -177,7 +177,7 @@ stored region set" and 1–15 is the number of inline regions.
 
 | Op | Name | Section |
 |---|---|---|
-| `$00` | exit v2 | 2.3 |
+| `$00` | exit Remex | 2.3 |
 | `$01` | hello | 5 |
 | `$02` | auto-save control | 7.1 |
 | `$03` | sync SRAM now | 7.2 |
@@ -509,11 +509,11 @@ it.
 - The device sends a partly filled USB packet as soon as it has nothing more to send. It does not
   wait to fill 64 bytes.
 - On a protocol error the host cannot recover from (for example an out-of-band `seq` gap or an
-  unexpected `op`), the host should BREAK and enter v2 again.
+  unexpected `op`), the host should BREAK and enter Remex again.
 
 ## 12. Firmware requirements
 
-These address bugs in the legacy implementation and apply to the v2 implementation:
+These address bugs in the legacy implementation and apply to the Remex implementation:
 
 1. **The USB interrupt only moves bytes.** It copies OUT packets into a receive ring buffer and
    feeds the IN endpoint from a transmit ring buffer. All parsing, FPGA/SPI access and SD access
@@ -530,7 +530,26 @@ These address bugs in the legacy implementation and apply to the v2 implementati
 4. **Bounded work per pass.** The main loop handles at most one request and one watcher evaluation
    pass per iteration, so requests, watchers, MSU-1 refills and auto-save all make progress.
 
-## 13. Example
+## 13. Emulated devices
+
+An emulator may offer a Remex device to hosts on a TCP connection instead of a serial port. The byte
+stream on the connection is exactly the serial port's, and serial port events map as follows:
+
+| Serial port | TCP |
+|---|---|
+| Open the port, assert DTR | Connect |
+| Close the port, drop DTR: reset everything (section 2.4) | Close the connection |
+| `SEND_BREAK`: reset everything | Close the connection and connect again |
+
+The emulator listens on the loopback interface only. One connection at a time acts as the open port.
+Further connections wait, unread, until it closes, and the oldest then becomes the open port; a
+waiting connection that closes is dropped with no effect, so a host may probe the port by connecting
+and closing without disturbing a session. Port 24940 is the conventional default.
+
+Hosts enter Remex as in section 2.2, with the reconnect standing in for `Break()`. An emulator need
+not implement legacy commands other than the escape block.
+
+## 14. Example
 
 All bytes in hex. The session has just been entered.
 

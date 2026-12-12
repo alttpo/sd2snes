@@ -46,7 +46,7 @@ volatile uint8_t  cdc_bulkIN_ZLP      = 0;
 volatile uint8_t  cdc_bulkOUT_occupied = 0;
 
 /*----------------------------------------------------------------------------
-  Stream mode (USB protocol v2, see USB_PROTOCOL_V2.md)
+  Stream mode (Remex, see REMEX.md)
 
   In stream mode the bulk endpoints carry a plain byte stream. The USB IRQ
   only moves bytes: OUT packets go into cdc_rx_ring, IN packets are taken
@@ -321,7 +321,7 @@ uint32_t CDC_SetControlLineState (unsigned short wControlSignalBitmap) {
   Return Value: 1 - Success, 0 - Error
  *---------------------------------------------------------------------------*/
 uint32_t CDC_SendBreak (unsigned short wDurationOfBreak) {
-  /* BREAK resets the whole USB interface (legacy and v2 protocol state).
+  /* BREAK resets the whole USB interface (legacy and Remex protocol state).
      While the break is held, all received data is discarded; after it ends,
      received data is held (NAKed) until the main loop has done the reset. */
   if (wDurationOfBreak == 0xFFFF) {

@@ -49,7 +49,7 @@
 #include "cdcuser.h"
 #include "cheat.h"
 #include "yaml.h"
-#include "usbproto2.h"
+#include "remex.h"
 
 static inline void __DMB2(void) { asm volatile ("dmb" ::: "memory"); }
 
@@ -126,7 +126,7 @@ enum usbint_server_stream_state_e { FOREACH_SERVER_STREAM_STATE(GENERATE_ENUM) }
   OP(USBINT_SERVER_OPCODE_TIME)                 \
                                                 \
   OP(USBINT_SERVER_OPCODE_RESPONSE)             \
-  OP(USBINT_SERVER_OPCODE_PROTO2)
+  OP(USBINT_SERVER_OPCODE_REMEX)
 enum usbint_server_opcode_e { FOREACH_SERVER_OPCODE(GENERATE_ENUM) };
 #ifdef DEBUG_USB
 static const char *usbint_server_opcode_s[] = { FOREACH_SERVER_OPCODE(GENERATE_STRING) };
@@ -229,7 +229,7 @@ int usbint_reset_pending(void) {
 }
 
 // Return the whole USB interface to its initial state: legacy protocol idle
-// with empty buffers, v2 session ended. Main loop context only.
+// with empty buffers, Remex session ended. Main loop context only.
 static void usbint_reset_all(void) {
     USB_DisableIRQ();
 
@@ -248,8 +248,8 @@ static void usbint_reset_all(void) {
     f_close(&fh);
     f_closedir(&dh);
 
-    // v2 protocol and the CDC stream/legacy IN state
-    usbproto2_reset();
+    // Remex protocol and the CDC stream/legacy IN state
+    remex_reset();
     CDC_StreamMode(0);
 
     reset_requested = 0;
@@ -264,7 +264,7 @@ static void usbint_reset_all(void) {
     CDC_Poll();
 }
 
-// Enter v2 stream mode in response to the escape command.
+// Enter Remex stream mode in response to the escape command.
 static void usbint_enter_proto2(const uint8_t *nonce) {
     USB_DisableIRQ();
     server_state = USBINT_SERVER_STATE_IDLE;
@@ -272,7 +272,7 @@ static void usbint_enter_proto2(const uint8_t *nonce) {
     recv_buffer_offset = 0;
     CDC_StreamMode(1);
     USB_EnableIRQ();
-    usbproto2_start(nonce);
+    remex_start(nonce);
 }
 
 // TODO: New Design
@@ -494,9 +494,9 @@ void usbint_check_connect(void) {
         connected_prev = connected;
     }
 
-    // The v2 handler aborts its current operation when it sees the request
+    // The Remex handler aborts its current operation when it sees the request
     // and the reset is done once it has returned.
-    if (reset_requested && !usbproto2_busy()) {
+    if (reset_requested && !remex_busy()) {
         usbint_reset_all();
     }
 
@@ -510,8 +510,8 @@ int usbint_handler(void) {
 
     usbint_check_connect();
 
-    if (usbproto2_active()) {
-        usbproto2_service();
+    if (remex_active()) {
+        remex_service();
         // complete an exit or a reset requested during the service
         usbint_check_connect();
         return 0;
@@ -550,8 +550,8 @@ int usbint_handler_cmd(void) {
     server_info.offset = 0;
     server_info.error = 0;
 
-    // escape to the v2 protocol: no legacy response, the reply is a v2 hello
-    if (server_info.opcode == USBINT_SERVER_OPCODE_PROTO2) {
+    // escape to the Remex protocol: no legacy response, the reply is a Remex hello
+    if (server_info.opcode == USBINT_SERVER_OPCODE_REMEX) {
         usbint_enter_proto2((const uint8_t *)cmd_buffer + 8);
         return 0;
     }

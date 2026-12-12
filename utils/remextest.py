@@ -1,16 +1,16 @@
 #!/usr/bin/env python3
-"""Smoke test for the FXPAK USB protocol v2 (see src/USB_PROTOCOL_V2.md).
+"""Smoke test for the Remex (Retro Memory Extensions) protocol (see src/REMEX.md).
 
 Requires pyserial (pip install pyserial) for a serial PORT.
 
-PORT may also be pipe:BASE to test snes9x-emunwa's emulated device (SNES9X_FXPAK_PIPE=BASE):
-the host writes BASE.in, reads BASE.out, and sends BREAK through BASE.ctl.
+PORT may also be tcp:HOST:PORT to test an emulated device such as snes9x-emunwa's
+(SNES9X_FXPAK_PORT=PORT), which listens on 127.0.0.1.
 
-  usbv2test.py PORT                       basic checks: hello, region sets, reads, errors, exit
-  usbv2test.py PORT --watch ADDR K N      also register a watcher on counter byte ADDR (hex FXPAK
+  remextest.py PORT                       basic checks: hello, region sets, reads, errors, exit
+  remextest.py PORT --watch ADDR K N      also register a watcher on counter byte ADDR (hex FXPAK
                                           address) firing when (b & (2^K-1)) == N, reading 16 bytes
                                           of WRAM at $F50000, and print events for --seconds
-  usbv2test.py PORT --exe                 also install an NMI exec routine at $2C00 that counts
+  remextest.py PORT --exe                 also install an NMI exec routine at $2C00 that counts
                                           frames at $2DF0, check it runs once per frame, and remove
                                           it. A game must be running, past the hook hold-off (10 s
                                           after reset by default).
@@ -18,34 +18,34 @@ the host writes BASE.in, reads BASE.out, and sends BREAK through BASE.ctl.
 import argparse
 import os
 import select
+import socket
 import struct
 import sys
 import time
 
 
-class PipePort:
-    """The subset of serial.Serial used here, over snes9x-emunwa's FXPAK pipes."""
+class TcpPort:
+    """The subset of serial.Serial used here, over a TCP connection to an emulated FXPAK such as
+    snes9x-emunwa's (SNES9X_FXPAK_PORT). Connecting opens the port, closing it drops DTR, and a
+    BREAK is a reconnect: each resets the device."""
 
-    def __init__(self, base, timeout=0.05):
+    def __init__(self, host, port, timeout=0.05):
+        self.addr = (host, port)
         self.timeout = timeout
-        self.ctl = base + ".ctl"
-        # the emulator always holds the read end of .in, and opens the write
-        # end of .out once a reader exists
-        self.r = os.open(base + ".out", os.O_RDONLY | os.O_NONBLOCK)
-        self.w = os.open(base + ".in", os.O_WRONLY)
         self.buf = b""
+        self._connect()
+
+    def _connect(self):
+        self.sock = socket.create_connection(self.addr)
+        self.sock.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
 
     def _fill(self, wait):
-        r, _, _ = select.select([self.r], [], [], wait)
+        r, _, _ = select.select([self.sock], [], [], wait)
         if not r:
             return
-        try:
-            d = os.read(self.r, 65536)
-        except BlockingIOError:
-            return
+        d = self.sock.recv(65536)
         if not d:
-            # no writer yet: the emulator retries opening it every few ms
-            time.sleep(min(wait, 0.005))
+            raise ConnectionError("device closed the connection")
         self.buf += d
 
     @property
@@ -61,22 +61,12 @@ class PipePort:
         return out
 
     def write(self, data):
-        view = memoryview(data)
-        while view:
-            n = os.write(self.w, view)
-            view = view[n:]
-
-    def _ctl(self, line):
-        fd = os.open(self.ctl, os.O_WRONLY | os.O_NONBLOCK)
-        try:
-            os.write(fd, line.encode() + b"\n")
-        finally:
-            os.close(fd)
+        self.sock.sendall(data)
 
     def send_break(self, duration):
-        self._ctl("break on")
-        time.sleep(duration)
-        self._ctl("break off")
+        self.sock.close()
+        self.buf = b""
+        self._connect()
 
     def reset_output_buffer(self):
         pass
@@ -87,8 +77,9 @@ class PipePort:
 
 
 def open_port(port):
-    if port.startswith("pipe:"):
-        return PipePort(port[len("pipe:"):])
+    if port.startswith("tcp:"):
+        host, _, num = port[len("tcp:"):].rpartition(":")
+        return TcpPort(host or "127.0.0.1", int(num))
     import serial
     return serial.Serial(port, timeout=0.05)
 
@@ -125,7 +116,7 @@ class Session:
         while want not in self.buf:
             if time.monotonic() > end:
                 if b"USBA" in self.buf:
-                    raise RuntimeError("firmware answered in legacy framing: no v2 support")
+                    raise RuntimeError("firmware answered in legacy framing: no Remex support")
                 raise TimeoutError("no hello")
             self.buf += self.s.read(max(1, self.s.in_waiting))
         self.buf = self.buf[self.buf.index(want):]
