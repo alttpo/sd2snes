@@ -58,9 +58,18 @@
 #define P2_OP_WATCH_ADD     (0x40)
 #define P2_OP_WATCH_REMOVE  (0x41)
 #define P2_OP_WATCH_CLEAR   (0x42)
+#define P2_OP_CMD_READ      (0x50)
+#define P2_OP_CMD_WRITE     (0x51)
 #define P2_OP_WATCH_EVENT   (0xC0)
 
 #define P2_CHANNEL_OOB      (0x80)
+
+/* CMD space: the FPGA's 1 KiB snescmd block RAM, as the SNES sees it at
+   $2A00-$2DFF in banks $00-$3F/$80-$BF */
+#define P2_CMD_START        (0x2A00)
+#define P2_CMD_END          (0x2E00)
+/* first byte of the NMI exec hook; non-zero arms the hook */
+#define P2_CMD_EXE          (SNESCMD_EXE)
 
 enum p2_status {
   P2_OK = 0x00,
@@ -507,6 +516,68 @@ static void op_write_inline(uint8_t op, uint8_t seq, uint16_t len) {
 }
 
 /*****************************************************************************
+ * CMD space
+ *****************************************************************************/
+
+static void op_cmd_read(uint8_t op, uint8_t seq, uint16_t len) {
+  uint8_t p[4];
+  if (p2_rx_fixed(op, seq, len, p, 4)) return;
+  uint16_t addr = p[0] | ((uint16_t)p[1] << 8);
+  uint16_t size = p[2] | ((uint16_t)p[3] << 8);
+  if (size == 0) { p2_reply(op, seq, P2_BAD_ARGUMENT); return; }
+  if (addr < P2_CMD_START || (uint32_t)addr + size > P2_CMD_END) {
+    p2_reply(op, seq, P2_BAD_ADDRESS);
+    return;
+  }
+  if (p2_tx_header(op, seq, P2_OK, size)) return;
+  while (size) {
+    uint16_t chunk = size < sizeof(p2_buf) ? size : sizeof(p2_buf);
+    snescmd_readblock(p2_buf, addr, chunk);
+    if (p2_tx(p2_buf, chunk)) return;
+    addr += chunk;
+    size -= chunk;
+  }
+}
+
+/* Writes go in ascending address order, except that a byte for $2C00 is
+   written last, after everything else in the request. Writing it non-zero
+   arms the NMI exec hook, so a single request can install a whole routine
+   without the SNES ever entering a partly written one. If the request is
+   abandoned (stall, BREAK), the $2C00 byte is not written. */
+static void op_cmd_write(uint8_t op, uint8_t seq, uint16_t len) {
+  uint8_t p[2];
+  if (len < 3) {
+    p2_fail(op, seq, len, P2_BAD_LENGTH);
+    return;
+  }
+  if (p2_rx(p, 2)) return;
+  uint16_t addr = p[0] | ((uint16_t)p[1] << 8);
+  uint16_t size = len - 2;
+  if (addr < P2_CMD_START || (uint32_t)addr + size > P2_CMD_END) {
+    p2_fail(op, seq, size, P2_BAD_ADDRESS);
+    return;
+  }
+
+  int16_t exe = -1;
+  while (size) {
+    uint16_t chunk = size < sizeof(p2_buf) ? size : sizeof(p2_buf);
+    if (p2_rx(p2_buf, chunk)) return;
+    if (addr <= P2_CMD_EXE && P2_CMD_EXE < addr + chunk) {
+      uint16_t at = P2_CMD_EXE - addr;
+      exe = p2_buf[at];
+      if (at) snescmd_writeblock(p2_buf, addr, at);
+      if (at + 1 < chunk) snescmd_writeblock(p2_buf + at + 1, P2_CMD_EXE + 1, chunk - at - 1);
+    } else {
+      snescmd_writeblock(p2_buf, addr, chunk);
+    }
+    addr += chunk;
+    size -= chunk;
+  }
+  if (exe >= 0) snescmd_writebyte((uint8_t)exe, P2_CMD_EXE);
+  p2_reply(op, seq, P2_OK);
+}
+
+/*****************************************************************************
  * watchers
  *****************************************************************************/
 
@@ -634,6 +705,8 @@ static void p2_dispatch(uint8_t op, uint8_t seq, uint16_t len) {
       case P2_OP_WATCH_ADD:    op_watch_add(op, seq, len); return;
       case P2_OP_WATCH_REMOVE: op_watch_remove(op, seq, len); return;
       case P2_OP_WATCH_CLEAR:  op_watch_clear(op, seq, len); return;
+      case P2_OP_CMD_READ:     op_cmd_read(op, seq, len); return;
+      case P2_OP_CMD_WRITE:    op_cmd_write(op, seq, len); return;
       default: break;
     }
     if ((op & 0xF0) == P2_OP_READ) {

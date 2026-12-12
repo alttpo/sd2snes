@@ -51,7 +51,7 @@ Host sequence:
 1. Open the port and assert DTR.
 2. `ResetOutputBuffer()`, then `Break(50 ms)`, then `ResetInputBuffer()`.
 3. Send the **escape block** (below), in legacy framing.
-4. Read and discard bytes until the hello frame (section 4, `$01`) with `seq = $FF` and the same
+4. Read and discard bytes until the hello frame (section 5, `$01`) with `seq = $FF` and the same
    nonce arrives. Time out after about 1 s.
 5. Send v2 requests, starting with `seq = $00`.
 
@@ -90,7 +90,7 @@ still held in the USB endpoint would be read as legacy commands.
 ### 2.4 What a reset clears
 
 Every session end clears all of the following: `$00`, BREAK, DTR drop, USB bus reset or unplug,
-device power cycle, and a stalled host (section 10).
+device power cycle, and a stalled host (section 11).
 
 - v2 receive and transmit buffers, parser state, and the expected request sequence number.
 - The out-of-band sequence number.
@@ -191,6 +191,8 @@ stored region set" and 1–15 is the number of inline regions.
 | `$40` | register watcher | 8.1 |
 | `$41` | unregister watcher | 8.2 |
 | `$42` | clear all watchers | 8.3 |
+| `$50` | read CMD space | 9.1 |
+| `$51` | write CMD space | 9.2 |
 | `$7F` | reserved for extension | |
 | `$C0` | watcher event (out-of-band) | 8.4 |
 
@@ -282,7 +284,7 @@ Regions are written in order as they arrive. If the request turns out to be malf
 - `$F50000`–`$F6FFFF` is the FXPAK's shadow copy of WRAM. The FPGA fills it by snooping CPU writes,
   so DMA writes to WRAM do not appear there. Writing to it changes only the shadow copy, not the
   SNES's WRAM.
-- The legacy CMD space (`$2Axx`) is not reachable in v1.
+- The CMD space (`$2A00`–`$2DFF`) is not part of this address space. Use `$50` and `$51` (section 9).
 
 ## 7. SRAM saving
 
@@ -393,7 +395,97 @@ Timing: the reads start as soon as the device sees the matching `b`, normally we
 millisecond after the SNES writes it. Large sets take longer to read than a scanline, so SNES-side
 code should keep the watched data stable for a while after updating the counter.
 
-## 9. Ordering guarantees
+## 9. CMD space
+
+The CMD space is the FPGA's 1 KiB command RAM (`snescmd` in the firmware and FPGA). It holds the
+firmware's SNES-side hooks and the mailboxes between the SNES and the MCU, and the NMI exec hook,
+which runs host-supplied code on the SNES CPU.
+
+The SNES sees it at `$2A00`–`$2DFF` in banks `$00`–`$3F` and `$80`–`$BF`, but only while the FPGA
+unlocks it: while the menu runs, while the CPU is inside one of the hooks, or when `$2BB2` grants
+access (section 9.3). At any other time those addresses are open bus to the game.
+
+The CMD space is not part of the `u24` address space of sections 6 and 8, and region sets cannot
+refer to it. Addresses in this section are the SNES addresses `$2A00`–`$2DFF`.
+
+### 9.1 `$50` read CMD space
+
+Request payload: `addr u16`, `size u16` (`len` = 4).
+
+Response payload: `size` bytes from `addr` up.
+
+Errors: `BAD_ARGUMENT` (size 0), `BAD_ADDRESS` (`addr` < `$2A00` or `addr + size` > `$2E00`).
+
+### 9.2 `$51` write CMD space
+
+Request payload: `addr u16`, then the data. `len` = 2 + data size, at least 3.
+
+The device checks the address range before writing anything. It writes the bytes in ascending
+address order, with one exception: if the range includes `$2C00`, the byte for `$2C00` is written
+last, after all the others. If the session ends partway through the request, earlier bytes may have
+been written, but `$2C00` has not.
+
+Errors: `BAD_LENGTH` (`len` < 3), `BAD_ADDRESS` (`addr` < `$2A00` or `addr + len − 2` > `$2E00`).
+
+Writes have the FPGA side effects of section 9.3: `$2C00` arms or disarms the exec hook, and
+`$2BB2` loads the map unlock register.
+
+### 9.3 Layout
+
+| Address | Size | Name | Contents |
+|---|---|---|---|
+| `$2A00` | 1 | `MCU_CMD` | Command from the SNES to the MCU. The menu issues its commands here. In a game, the in-game hook copies the command for a pressed button combination here (`$80` reset, `$81` reset to menu, `$82`/`$83` cheats on/off, `$84` kill the NMI hook, `$85` hooks off for 10 s, `$40`/`$41` save/load state). **Writing a command here issues it.** |
+| `$2A01` | 1 | | Command parameter (ROM slot for combo carts). |
+| `$2A02` | 1 | `SNES_CMD` | MCU's reply to the menu (`$55` ready, `$AA` error). |
+| `$2A04` | 12 | `MCU_PARAM` | Command parameters: RTC time, file and directory addresses, skin and cheat sources. |
+| `$2A10`–`$2AFF` | 240 | in-game hook | Copied from the menu ROM when a game starts (`snescmd_prepare_nmihook`). The NMI/IRQ hook entry `$2A10` (reads the pads, runs WRAM cheats, enters the savestate handler), the return vector at `$2A6C`, and the reset hook at `$2A7D`. |
+| `$2AD8`–`$2B9F` | 6 per cheat | WRAM cheats | Up to 32 `lda #v` / `sta $bbaaaa` pairs, ended by `rts`, called once per NMI. Overlaps the end of the hook image. Rewritten from the cheat list when a game starts. |
+| `$2AF9`–`$2AFE` | 6 | warm boot | Warm reset signature, its complement and the saved stack pointer (menu and SPC player). |
+| `$2BB0` | 1 | `COMBO_VERSION` | Combo cart support version. |
+| `$2BB2` | 1 | `MAP` | Map unlock register. Bits 0/1: SNES write/read access to the CMD space. Bits 2/3: write/read access to FXPAK memory in banks `$E0`–`$EF`. Bits 4/5: the same for `$F0`–`$FF`. The FPGA also loads this register when the MCU (or the host, with `$51`) writes this byte. |
+| `$2BF0` | 2 | `NMI_PAD` | Pad state read by the in-game hook. |
+| `$2BF2` | 1 | `NMI_CMD` | Command the FPGA mapped from that pad state. |
+| `$2BFA`–`$2BFF` | 6 | hook flags | `$4200` mirror, pad latch, buttons enable, vector disable, WRAM-cheat disable, WRAM-cheat count. |
+| `$2C00`–`$2DFF` | 512 | `EXE` | NMI exec hook (section 9.4). |
+
+Only `$2C00` and `$2BB2` have side effects in the FPGA. Everything else is plain RAM that the
+firmware and the hooks read. Writing the hook areas while a game runs changes code that the SNES
+executes every frame. The menu also runs from this RAM, and it uses `MCU_CMD`, `SNES_CMD` and
+`MCU_PARAM` for every menu operation, so do not write the CMD space while the menu is running.
+
+### 9.4 NMI exec hook
+
+While `$2C00` is non-zero, the FPGA answers the CPU's next native-mode NMI vector fetch (`$00FFEA`)
+with `$2C00`, so the CPU runs the code at `$2C00` instead of the game's NMI handler. While that code
+runs, the FPGA unlocks the CMD space and gives the SNES read and write access to all FXPAK memory in
+banks `$C0`–`$FF`. For example, `$F50000`–`$F6FFFF` is the WRAM shadow, `$E00000` is SRAM, and
+other addresses are free PSRAM.
+
+The code must end with `jmp ($FFEA)` (`6C EA FF`). The FPGA detects that read of `$FFEA`, locks
+the memory map again, and the CPU continues into the in-game hook if it is enabled, or the game's
+NMI handler. The code must preserve the CPU state the game's handler expects. The code runs on
+every NMI until `$2C00` is set to `$00`.
+
+The hook only runs when the FPGA's NMI hooks are active:
+
+- not during the first 10 seconds after a SNES reset, if `enable_hook_holdoff` is set in the
+  config (the default);
+- not for 10 seconds after command `$85`;
+- only for NMI in native mode. An IRQ, or an NMI in emulation mode, does not trigger it;
+- only if the game uses NMI. The FPGA picks NMI or IRQ for its hooks by watching which vectors the
+  game fetches.
+
+To replace a routine safely:
+
+1. If a routine may be running, write `$2C00 = $00`, then wait until at least one NMI has passed
+   (more than 17 ms, or until a watcher on a frame counter has moved).
+2. Write the new routine in a single `$51` request starting at `$2C00`. The device writes `$2C00`
+   last (section 9.2), so the hook is armed only after the rest of the routine is in place.
+
+A routine written in one request with step 1 skipped can be overwritten while the CPU is executing
+it.
+
+## 10. Ordering guarantees
 
 1. On-demand responses arrive in request order, one per request.
 2. Frames never interleave.
@@ -402,7 +494,7 @@ code should keep the watched data stable for a while after updating the counter.
 5. The out-of-band `seq` increases by exactly 1 per out-of-band frame. A gap means lost data; the
    host should reset the session.
 
-## 10. Flow control and host requirements
+## 11. Flow control and host requirements
 
 - The host may pipeline any number of requests. When the device's receive buffer is full, it stops
   accepting USB OUT packets (NAK), and host writes block until there is room.
@@ -419,7 +511,7 @@ code should keep the watched data stable for a while after updating the counter.
 - On a protocol error the host cannot recover from (for example an out-of-band `seq` gap or an
   unexpected `op`), the host should BREAK and enter v2 again.
 
-## 11. Firmware requirements
+## 12. Firmware requirements
 
 These address bugs in the legacy implementation and apply to the v2 implementation:
 
@@ -438,7 +530,7 @@ These address bugs in the legacy implementation and apply to the v2 implementati
 4. **Bounded work per pass.** The main loop handles at most one request and one watcher evaluation
    pass per iteration, so requests, watchers, MSU-1 refills and auto-save all make progress.
 
-## 12. Example
+## 13. Example
 
 All bytes in hex. The session has just been entered.
 
