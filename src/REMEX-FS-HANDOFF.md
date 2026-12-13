@@ -2,8 +2,9 @@
 
 Status, 2026-12-12: the protocol is specified in `REMEX.md` section 10 (filesystem opcodes
 `$60`–`$6F`) and section 14.1 (filesystem on an emulated device), commit `e7b7c07` on `jsd-fw`.
-Steps 2 to 5 of section 8 are done (snes-devices, emulator, SNI, firmware); what remains is testing
-on hardware (step 6) and the open questions (section 9).
+Steps 2 to 5 of section 8 are done (snes-devices, emulator, SNI, firmware). Step 6 (hardware) is
+partly done: on 2026-12-12 `remextest.py` passed in full on an FXPAK Pro (section 8.1). The rest of
+step 6 and the open questions (section 9) remain.
 This document is the plan for the implementation. Where it and `REMEX.md` disagree, `REMEX.md`
 wins: fix this document.
 
@@ -278,6 +279,38 @@ End-to-end in `services/grpcimpl` against `remexsim` (like `remex_test.go`):
    MSU-1 games, save states, cheats) now that `_FS_LOCK` is on.
 
 Steps 2–5 were verified without hardware, as the rest of Remex was.
+
+### 8.1 Hardware results, 2026-12-12
+
+FXPAK Pro (MCU variant, mk3 or mk3-stm32, not recorded) on macOS over USB CDC, firmware built from
+`remex` (hello `fw` = `$b14674cd`). Hello reports v1, 32 sets, 16 watchers,
+pool 256, features `$00000001`. Card: 1874 MiB FAT32, 16 KiB clusters.
+
+- **`remextest.py PORT`** from the menu: all memory, CMD space and error checks pass.
+- **`remextest.py PORT --fs-only`** from the menu: all filesystem checks pass (54 path vectors,
+  locking, read-only, 60-entry listings, handles closed by a reset with data kept). `$61` free space
+  takes 230 ms on this card.
+- **Upload and boot:** `alttp-us.sfc` (1 MiB) written to `/remex/alttp-us.sfc` with 4 KiB `$6B` writes,
+  16 in flight: 2.98 s (343 KiB/s). `$6D` CRC-32 on the device in 64 KiB pieces: 1.07 s, matches
+  zlib. Pipelined `$6A` read-back: 2.15 s (476 KiB/s), identical. Legacy `BOOT` of that file after
+  `$00` exit started the game; the ROM header and WRAM frame counter confirmed it.
+- **`--exe`** with ALTTP running: the NMI exec routine ran 59.7 times/s and stopped at `$2C00` = 0.
+- **`--watch F5001A 0 0`**: 121 events in 2 s, every counter step 1, `skipped` 0.
+  **`--watch F5001A 2 0`**: 31 events in 2 s, every step 4, `skipped` 0.
+- **Latency:** a 16-byte inline read round trip is 23 ms in the menu (the menu loop's
+  `sleep_ms(20)`, `snes.c`) and 0.5–6 ms (3.0 ms average) with a game running. In a game: 100
+  pipelined 272-byte set reads in 103 ms; bulk 15 × 256-byte reads 466 KiB/s.
+- **Watcher bandwidth per frame** (one `k = 0` watcher on `$F5001A`, a set of WRAM regions at
+  `$F50000`, ALTTP in its intro, 8 s per size near the limit, 4 s elsewhere): every frame delivered up to **6656 bytes per frame**
+  (60.1 events/s, 391 KiB/s). Above that frames are missed: 7168 B 96%, 7680 B 91%, 8192 B 86%,
+  16 KiB 47%, 65280 B (the largest set, 255 regions) 14% of frames. Throughput levels off at about
+  400–500 KiB/s, near the bulk read rate. The misses are most likely frames where the device was still busy
+  with the previous event, which section 8.4 says are not reported in `skipped` (always 0): the host sees them only as gaps
+  in `b`.
+
+Not yet tested on hardware: the other MCU variant, `--fs` with a game running, uploads
+while a watcher runs, MSU-1 `BUSY`, DTR drop mid-write, card removal, long non-CP1252 names, and
+SNI's `DeviceRemexFilesystem` against the FXPAK.
 
 ## 9. Open questions
 
