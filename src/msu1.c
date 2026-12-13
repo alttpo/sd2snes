@@ -239,6 +239,8 @@ int msu1_check(uint8_t* filename) {
   strcpy((char*)file_buf, (char*)filename);
   strcpy(strrchr((char*)file_buf, (int)'.'), ".msu");
   printf("MSU datafile: %s\n", file_buf);
+  /* the previous game's, if it was not closed (it holds a lock) */
+  f_close(&msudata);
   if(f_open(&msudata, (const TCHAR*)file_buf, FA_READ) != FR_OK) {
     printf("MSU datafile not found\n");
     return 0;

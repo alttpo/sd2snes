@@ -66,6 +66,9 @@ void file_init() {
 }
 
 void file_open(const uint8_t* filename, BYTE flags) {
+  /* With _FS_LOCK, a file left open holds its lock until it is closed:
+     close one that a caller left open (a no-op on a closed handle). */
+  f_close(&file_handle);
   file_res = f_open(&file_handle, (TCHAR*)filename, flags);
   file_block_off = sizeof(file_buf);
   file_block_max = sizeof(file_buf);

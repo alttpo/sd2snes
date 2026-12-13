@@ -566,6 +566,7 @@ int usbint_handler_cmd(void) {
             server_info.error |= f_stat((TCHAR*)stringParam, &fi);
             server_info.size = fi.fsize;
             server_info.total_size = server_info.size;
+            f_close(&fh); // a no-op unless a transfer was cut short
             server_info.error |= f_open(&fh, (TCHAR*)stringParam, FA_READ);
         }
         else if (server_info.space == USBINT_SERVER_SPACE_CFG) {
@@ -585,6 +586,7 @@ int usbint_handler_cmd(void) {
     case USBINT_SERVER_OPCODE_PUT: {
         if (server_info.space == USBINT_SERVER_SPACE_FILE) {
             // file
+            f_close(&fh);
             server_info.error = f_open(&fh, (TCHAR*)stringParam, FA_WRITE | FA_CREATE_ALWAYS);
         }
         else {
@@ -641,6 +643,7 @@ int usbint_handler_cmd(void) {
         fiCont = 0;
         fi.lfname = fbuf;
         fi.lfsize = MAX_STRING_LENGTH;
+        f_closedir(&dh);
         server_info.error |= f_opendir(&dh, (TCHAR *)stringParam) != FR_OK;
         server_info.size = 1;
         server_info.total_size = server_info.size;

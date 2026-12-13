@@ -705,7 +705,7 @@ Request payload: the path. Removes a file, or a folder that is empty. The device
 folders recursively: a host removes the contents first.
 
 Errors: `BAD_PATH`, `IO_ERROR` (`FR_NO_FILE`, `FR_DENIED` for a non-empty folder or a read-only
-entry, `FR_LOCKED` for an open file).
+entry, `FR_LOCKED` for an open file or a folder open on a handle).
 
 #### 10.6.6 `$65` rename or move
 
@@ -725,7 +725,8 @@ the folder entry changes; file data is not copied.
   the destination is already gone.
 - A destination that names the same entry with different case changes only the case of its name.
 - Moving a folder into itself or one of its own subfolders gives `BAD_PATH`.
-- An open file cannot be renamed, moved or replaced (`IO_ERROR` `FR_LOCKED`).
+- An open file, or a folder open on a handle, cannot be renamed, moved or replaced (`IO_ERROR`
+  `FR_LOCKED`).
 
 #### 10.6.7 `$66` set file info
 
@@ -786,6 +787,9 @@ Request payload (`len` = 7): `fid u8`, `offset u32`, `count u16`.
 
 Response payload: the file's bytes from `offset`, at most `count` of them. Fewer are sent when the
 file ends first, and none when `offset` is at or past the end.
+
+If the card fails after the device has started sending the data, it cannot report `IO_ERROR` any
+more: it ends the session (section 2.4) rather than send wrong data. The same applies to `$6F`.
 
 Errors: `ID_RANGE`, `ID_NOT_FOUND`, `BAD_ARGUMENT` (not a file, not opened for reading, `count` 0
 or > `max_io`), `IO_ERROR`.
@@ -870,7 +874,8 @@ Errors: `ID_RANGE`, `ID_NOT_FOUND`, `BAD_ARGUMENT` (not a folder, `max_bytes`), 
 - **Locking.** A file may be open for reading by any number of handles, or for writing by one, and
   not both. This includes files the firmware itself has open, such as a running MSU-1 game's
   `.msu` and `.pcm` files. Opening a file against these rules, and removing, renaming or replacing
-  an open file, gives `IO_ERROR` `FR_LOCKED`.
+  an open file, gives `IO_ERROR` `FR_LOCKED`; so does removing or renaming a folder that a handle
+  has open.
 - **The running game.** The game runs from the FXPAK's memory: changing or removing its ROM file
   does not affect it until it is loaded again. Its `.srm` file is not kept open, so it can be
   written, but the firmware's next SRAM save (auto-save, reset or return to the menu) overwrites

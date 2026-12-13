@@ -2,7 +2,8 @@
 
 Status, 2026-12-12: the protocol is specified in `REMEX.md` section 10 (filesystem opcodes
 `$60`–`$6F`) and section 14.1 (filesystem on an emulated device), commit `e7b7c07` on `jsd-fw`.
-Steps 2 to 4 of section 8 are done (snes-devices, emulator, SNI); the firmware is not started.
+Steps 2 to 5 of section 8 are done (snes-devices, emulator, SNI, firmware); what remains is testing
+on hardware (step 6) and the open questions (section 9).
 This document is the plan for the implementation. Where it and `REMEX.md` disagree, `REMEX.md`
 wins: fix this document.
 
@@ -99,6 +100,39 @@ See `REMEX.md` for the exact formats. In short:
    docker repo), then set the limits. `FIL` is about 550 bytes with `_FS_TINY 0`.
 10. **`utils/remextest.py`:** tests for every opcode and status, the path-rejection list,
     pipelined write-then-read, CRC against `zlib.crc32`, handle limits, handles closed on BREAK.
+
+### 4.1 As built
+
+- `remexfs.c` (opcodes), `remexpath.c` (path decoder, UTF-8 names), `remex_int.h` (what `remex.c`
+  shares with them). The handle table is in zeroed RAM, so a reset before the first session never
+  closes the uninitialised `FIL`/`DIR` objects in AHB RAM. The legacy `fh`/`dh`/`fbuf` are not
+  reused: everything fits without them.
+- Limits as planned: 8 handles, 2 files, 2 folders, `max_path` 255, `max_io` 4096, `max_crc` 65536.
+- RAM, LPC1756 (mk3), before → after: AHB RAM 12716 → 15228 of 16384 bytes (1156 free); `.data` +
+  `.bss` 11348 → 11580 of 16272 (4692 left for the stack, which the new code uses little of: under
+  110 bytes per frame before FatFs). Flash 122.9 → 129.6 KB of 208 KB. mk3-stm32 has the same AHB
+  figure inside its 64 KiB RAM.
+- `$6F` reads its entries twice (from a saved copy of the `DIR`): once to count what fits in
+  `max_bytes`, once to send them, so no response buffer is needed. `$6A` reads the first 512 bytes
+  before the response header. A card failure after the header ends the session (now in REMEX.md).
+- At most one filesystem request per pass while a game runs: `remex_service` holds back the header
+  of a second one until the next pass.
+- FatFs changes (`ff.c`, `ff.h`): `FILINFO.lfnlost` marks a long name that did not convert to
+  CP1252 (the short-name flag); `f_stat` now returns the stored long name instead of the caller's
+  spelling (R0.11 compares names in place and never loads the stored one). `f_rename` refusing a
+  case-only rename and not stopping a folder move into itself are handled in `remexfs.c`, as is
+  `f_open` saying `FR_NO_FILE` for a folder (`FR_DENIED`).
+- FatFs keys an open folder's lock by its own cluster, but remove and rename look up the entry in
+  the parent, so it would not stop removing a folder that a handle lists. `remexfs.c` checks open
+  folder handles by cluster (emulator and remexsim already refused; REMEX.md now says so).
+- `_FS_LOCK` is 12: the firmware's own `file_handle`, `msudata`, `msuaudio`, the menu's folder
+  scan, legacy `fh`/`dh` (never at the same time as Remex), Remex's 2 files and 2 folders, and the
+  CLI's objects. The audit found objects left open, which would hold a lock entry: `file_open` now
+  closes a handle a caller left open, `msu1_check` closes the previous game's `.msu`, `load_rom` and
+  `load_sram_offload` close on their early returns, the CLI's `ls` and `cat` close what they open,
+  and the legacy `GET`/`PUT`/`LS` close a transfer that was cut short before opening another.
+- `utils/remextest.py --fs-only` runs only the filesystem checks. `src/utils/remexpath_test.py`
+  checks the decoder against `utils/remex_paths.json`.
 
 ## 5. Emulator (snes9x-emunwa, branch `jsd-macos-gtk`, `fxpak-remex/`)
 
@@ -231,11 +265,19 @@ End-to-end in `services/grpcimpl` against `remexsim` (like `remex_test.go`):
    snes-devices `c6048ef` on `remex`. `DeviceFilesystem` now returns device errors with their gRPC
    codes. The legacy fake's `DeviceFilesystem` tests stay in snes-devices (`fxpakpro` package);
    SNI's run against `remexsim` only.
-5. Firmware: RAM measurement, `_FS_LOCK` audit, `remexfs.c`, `remextest.py`.
+5. ~~Firmware: RAM measurement, `_FS_LOCK` audit, `remexfs.c`, `remextest.py`~~: done on `jsd-fw`
+   (see section 4.1). Not run on an FXPAK yet: the code was tested on a host
+   (`src/utils/remexfs_host`) with the firmware's own FatFs and a FAT32 image, where
+   `remextest.py --fs-only` passes, and both firmware variants build without warnings.
 6. Hardware: throughput, watcher gaps during uploads, MSU-1 `BUSY`, `_FS_LOCK` regressions, pulling
-   DTR mid-write and checking the card.
+   DTR mid-write and checking the card. Start with `utils/remextest.py PORT --fs` (from the menu and
+   with a game running), then SNI's `DeviceRemexFilesystem` with a large upload while a
+   `WatchMemory` stream runs. Things the host build could not cover: the card's real write speed
+   (the 512-byte `f_write` pace), `$61` on a large card, a long name that CP1252 cannot represent
+   (the short-name flag), card removal with handles open, and the firmware's own file use (menu,
+   MSU-1 games, save states, cheats) now that `_FS_LOCK` is on.
 
-Steps 2–4 can be verified end to end without hardware, as the rest of Remex was.
+Steps 2–5 were verified without hardware, as the rest of Remex was.
 
 ## 9. Open questions
 

@@ -17,6 +17,7 @@ PORT may also be tcp:HOST:PORT to test an emulated device such as snes9x-emunwa'
   remextest.py PORT --fs                  also test the filesystem opcodes $60-$6F, in the folder
                                           /remextest on the card, which it creates and removes. Do
                                           not run it while MSU-1 is playing.
+  remextest.py PORT --fs-only             only the filesystem tests (no memory access)
   remextest.py PORT --fs --fs-root DIR    for an emulated device whose SD card is the local folder
                                           DIR (SNES9X_FXPAK_SD_ROOT): also check that symbolic links
                                           cannot reach outside it.
@@ -178,27 +179,8 @@ def check(name, cond):
 check.failed = False
 
 
-def main():
-    ap = argparse.ArgumentParser()
-    ap.add_argument("port")
-    ap.add_argument("--watch", nargs=3, metavar=("ADDR", "K", "N"))
-    ap.add_argument("--seconds", type=float, default=5)
-    ap.add_argument("--exe", action="store_true")
-    ap.add_argument("--fs", action="store_true")
-    ap.add_argument("--fs-root")
-    args = ap.parse_args()
-
-    s = Session(args.port)
-    hello = s.enter()
-    ver, max_sets, max_watchers, state = hello[4], hello[5], hello[6], hello[7]
-    pool, fwver = struct.unpack_from("<HI", hello, 8)
-    features = struct.unpack_from("<I", hello, 16)[0] if len(hello) >= 20 else 0
-    print(f"v{ver} sets={max_sets} watchers={max_watchers} pool={pool} state={state:02x} fw={fwver:08x} "
-          f"features={features:08x}")
-
-    st, data = s.call(0x01, b"\x01\x02\x03\x04")
-    check("hello in session", st == 0 and data[:4] == b"\x01\x02\x03\x04")
-
+def memory_tests(s, args):
+    """Region sets, reads, CMD space, and with --watch or --exe those."""
     st, data = s.call(0x10, bytes([0, 2]) + region(0xF50000, 16) + region(0xE00000, 0))
     check("define set 0", st == 0 and data == struct.pack("<H", 272))
     st, data = s.call(0x20, b"\x00")
@@ -311,7 +293,33 @@ def main():
         check(f"{count} watcher events", count > 0)
         st, _ = s.call(0x42)
 
-    if args.fs:
+
+def main():
+    ap = argparse.ArgumentParser()
+    ap.add_argument("port")
+    ap.add_argument("--watch", nargs=3, metavar=("ADDR", "K", "N"))
+    ap.add_argument("--seconds", type=float, default=5)
+    ap.add_argument("--exe", action="store_true")
+    ap.add_argument("--fs", action="store_true")
+    ap.add_argument("--fs-root")
+    ap.add_argument("--fs-only", action="store_true")
+    args = ap.parse_args()
+
+    s = Session(args.port)
+    hello = s.enter()
+    ver, max_sets, max_watchers, state = hello[4], hello[5], hello[6], hello[7]
+    pool, fwver = struct.unpack_from("<HI", hello, 8)
+    features = struct.unpack_from("<I", hello, 16)[0] if len(hello) >= 20 else 0
+    print(f"v{ver} sets={max_sets} watchers={max_watchers} pool={pool} state={state:02x} fw={fwver:08x} "
+          f"features={features:08x}")
+
+    st, data = s.call(0x01, b"\x01\x02\x03\x04")
+    check("hello in session", st == 0 and data[:4] == b"\x01\x02\x03\x04")
+
+    if not args.fs_only:
+        memory_tests(s, args)
+
+    if args.fs or args.fs_only:
         if features & 1:
             fs_tests(s, args)
             hello = s.enter()

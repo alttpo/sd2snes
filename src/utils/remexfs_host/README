@@ -1,0 +1,21 @@
+remexfs_host: the firmware's Remex filesystem code on a host computer
+=====================================================================
+
+remexfs.c, remexpath.c and the firmware's FatFs (ff.c, ccsbcs.c), built for
+the host with a small harness (harness.c) that serves a FAT image file as the
+SD card over Remex on TCP. It tests the filesystem opcodes ($60-$6F) without
+an FXPAK; it does not test USB, timing, MSU-1 or the rest of the firmware.
+
+The harness understands the escape command, $00, $01 and $60-$6F, like
+snes9x's emulated FXPAK on TCP. Reconnecting ends the session, as BREAK does.
+The game is never running and MSU-1 never active.
+
+    make -C src/utils/remexfs_host
+    src/utils/remexfs_host/remexfs_host --format /tmp/card.img 4096   # FAT32, 32 KiB clusters
+    src/utils/remexfs_host/remexfs_host /tmp/card.img 24961 &
+    python3 utils/remextest.py tcp:127.0.0.1:24961 --fs-only
+
+The image is a sparse file; 4096 MiB is the smallest size that gives FAT32
+with 32 KiB clusters. Run the harness again after changing the firmware
+sources: the Makefile copies them into obj/ next to stub headers (stubs/),
+including an integer.h with 32-bit DWORD for 64-bit hosts.

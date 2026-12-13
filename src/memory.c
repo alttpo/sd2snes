@@ -268,7 +268,10 @@ uint32_t load_rom(uint8_t* filename, uint32_t base_addr, uint8_t flags) {
   uint8_t *sgb_filename = filename;
   DWORD sgb_filesize = file_handle.fsize;
   sgb_id(&sgb_romprops, sgb_filename);
-  if (!sgb_update_file(&filename)) return 0;
+  if (!sgb_update_file(&filename)) {
+    file_close();
+    return 0;
+  }
 
   filesize = file_handle.fsize;
   smc_id(&romprops, file_offset);
@@ -661,7 +664,10 @@ uint32_t load_sram_offload(uint8_t* filename, uint32_t base_addr, uint8_t flags)
       printf("load_sram_offload: skipping 512b header\n");
     }
   }
-  if(file_res) return 0;
+  if(file_res) {
+    file_close();
+    return 0;
+  }
   for(;;) {
     ff_sd_offload=1;
     sd_offload_tgt=0;

@@ -274,7 +274,7 @@ static void cmd_show_directory(void) {
     res = f_readdir(&dh, &finfo);
     if (res != FR_OK) {
       print_fresult(res, "f_readdir failed");
-      return;
+      break;
     }
 
     /* Abort if none was found */
@@ -301,6 +301,8 @@ static void cmd_show_directory(void) {
 
     printf("\n");
   } while (finfo.fname[0]);
+  /* with _FS_LOCK an open folder holds a lock entry */
+  f_closedir(&dh);
 }
 
 static void cmd_loadrom(void) {
@@ -508,6 +510,7 @@ static void cmd_cat(void) {
       while(f_gets(buf, sizeof(buf), &catfile)) {
         uart_puts(buf);
       }
+      f_close(&catfile);
     } else {
       print_fresult(res, "f_open %s failed", curchar);
     }

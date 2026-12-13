@@ -174,6 +174,7 @@ typedef struct {
 #if _USE_LFN
 	TCHAR*	lfname;			/* Pointer to the LFN buffer */
 	UINT 	lfsize;			/* Size of LFN buffer in TCHAR */
+	BYTE	lfnlost;		/* sd2snes: the entry has an LFN, but it did not fit lfname or the code page */
 #endif
 } FILINFO;
 

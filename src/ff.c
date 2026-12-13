@@ -1697,16 +1697,17 @@ void get_fileinfo (		/* No return code */
 #if _USE_LFN
 	if (fno->lfname) {
 		i = 0; p = fno->lfname;
+		fno->lfnlost = 0;
 		if (dp->sect && fno->lfsize && dp->lfn_idx != 0xFFFF) {	/* Get LFN if available */
 			lfn = dp->lfn;
 			while ((w = *lfn++) != 0) {		/* Get an LFN character */
 #if !_LFN_UNICODE
 				w = ff_convert(w, 0);		/* Unicode -> OEM */
-				if (!w) { i = 0; break; }	/* No LFN if it could not be converted */
+				if (!w) { i = 0; fno->lfnlost = 1; break; }	/* No LFN if it could not be converted */
 				if (_DF1S && w >= 0x100)	/* Put 1st byte if it is a DBC (always false on SBCS cfg) */
 					p[i++] = (TCHAR)(w >> 8);
 #endif
-				if (i >= fno->lfsize - 1) { i = 0; break; }	/* No LFN if buffer overflow */
+				if (i >= fno->lfsize - 1) { i = 0; fno->lfnlost = 1; break; }	/* No LFN if buffer overflow */
 				p[i++] = (TCHAR)w;
 			}
 		}
@@ -3375,7 +3376,15 @@ FRESULT f_stat (
 		res = follow_path(&dj, path);	/* Follow the file path */
 		if (res == FR_OK) {				/* Follow completed */
 			if (dj.dir) {		/* Found an object */
-				if (fno) get_fileinfo(&dj, fno);
+#if _USE_LFN
+				/* sd2snes: follow_path leaves the name as the caller spelled it in
+				   the LFN buffer; read the entry's own LFN for the stored name */
+				if (fno && fno->lfname && dj.lfn_idx != 0xFFFF) {
+					res = dir_sdi(&dj, dj.lfn_idx);
+					if (res == FR_OK) res = dir_read(&dj, 0);
+				}
+#endif
+				if (res == FR_OK && fno) get_fileinfo(&dj, fno);
 			} else {			/* It is root directory */
 				res = FR_INVALID_NAME;
 			}

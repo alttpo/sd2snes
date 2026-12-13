@@ -14,8 +14,8 @@
    Foundation, Inc., 59 Temple Place, Suite 330, Boston, MA  02111-1307  USA
 
    remex.c: Remex (Retro Memory Extensions) protocol: framed, pipelined
-            requests, region sets, watchers. See REMEX.md for the
-            specification.
+            requests, region sets, watchers. The filesystem opcodes are in
+            remexfs.c. See REMEX.md for the specification.
 
    Everything here runs in main loop context. The USB IRQ only moves bytes
    between the endpoints and the CDC stream rings (cdcuser.c).
@@ -35,6 +35,8 @@
 #include "cdcuser.h"
 #include "usbinterface.h"
 #include "remex.h"
+#include "remex_int.h"
+#include "remexfs.h"
 
 #define REMEX_VERSION          (1)
 #define REMEX_MAX_SETS         (32)
@@ -61,6 +63,8 @@
 #define REMEX_OP_WATCH_CLEAR   (0x42)
 #define REMEX_OP_CMD_READ      (0x50)
 #define REMEX_OP_CMD_WRITE     (0x51)
+#define REMEX_OP_FS_FIRST      (0x60)
+#define REMEX_OP_FS_LAST       (0x6F)
 #define REMEX_OP_WATCH_EVENT   (0xC0)
 
 #define REMEX_CHANNEL_OOB      (0x80)
@@ -71,23 +75,6 @@
 #define REMEX_CMD_END          (0x2E00)
 /* first byte of the NMI exec hook; non-zero arms the hook */
 #define REMEX_CMD_EXE          (SNESCMD_EXE)
-
-enum remex_status {
-  REMEX_OK = 0x00,
-  REMEX_BAD_SEQ,
-  REMEX_BAD_OPCODE,
-  REMEX_BAD_LENGTH,
-  REMEX_BAD_ARGUMENT,
-  REMEX_BAD_ADDRESS,
-  REMEX_ID_RANGE,
-  REMEX_ID_IN_USE,
-  REMEX_ID_NOT_FOUND,
-  REMEX_SET_IN_USE,
-  REMEX_NO_RESOURCES,
-  REMEX_BUSY,
-  REMEX_NOT_AVAILABLE,
-  REMEX_IO_ERROR
-};
 
 /* A region is stored as it is sent: addr u24 LE, size u8 (0 = 256), which
    reads as one little-endian u32: addr | size << 24. */
@@ -120,6 +107,10 @@ static uint8_t remex_expect_seq = 0;
 static uint8_t remex_oob_seq = 0;
 static uint8_t remex_game_active = 0;
 static uint8_t remex_watcher_count = 0;
+/* a request header read but held for the next pass (the per-pass limit on
+   filesystem requests) */
+static uint8_t remex_held_hdr[4];
+static uint8_t remex_held = 0;
 
 /* The tables and buffers live in AHB RAM, which is not zeroed at startup:
    remex_reset clears them before a session starts. */
@@ -152,13 +143,21 @@ static inline int region_valid(remex_region_t r) {
  * byte stream I/O (blocking, with abort and stall detection)
  *****************************************************************************/
 
+void remex_end_session(void) {
+  remex_abort = 1;
+}
+
+int remex_game_running(void) {
+  return remex_game_active;
+}
+
 static int remex_should_stop(void) {
   if (usbint_reset_pending()) remex_abort = 1;
   return remex_abort;
 }
 
 /* receive exactly n bytes; dst may be NULL to discard them */
-static int remex_rx(uint8_t *dst, uint32_t n) {
+int remex_rx(uint8_t *dst, uint32_t n) {
   uint8_t scratch[32];
   tick_t last = getticks();
   while (n) {
@@ -179,12 +178,12 @@ static int remex_rx(uint8_t *dst, uint32_t n) {
   return 0;
 }
 
-static int remex_skip(uint32_t n) {
+int remex_skip(uint32_t n) {
   return remex_rx(NULL, n);
 }
 
 /* queue exactly n bytes for sending */
-static int remex_tx(const uint8_t *src, uint32_t n) {
+int remex_tx(const uint8_t *src, uint32_t n) {
   tick_t last = getticks();
   while (n) {
     if (remex_should_stop()) return -1;
@@ -204,24 +203,24 @@ static int remex_tx(const uint8_t *src, uint32_t n) {
   return 0;
 }
 
-static int remex_tx_header(uint8_t op, uint8_t seq, uint8_t status, uint16_t len) {
+int remex_tx_header(uint8_t op, uint8_t seq, uint8_t status, uint16_t len) {
   uint8_t hdr[5] = { op, seq, status, len & 0xFF, len >> 8 };
   return remex_tx(hdr, sizeof(hdr));
 }
 
 /* empty response */
-static void remex_reply(uint8_t op, uint8_t seq, uint8_t status) {
+void remex_reply(uint8_t op, uint8_t seq, uint8_t status) {
   remex_tx_header(op, seq, status, 0);
 }
 
 /* response with a one-byte payload */
-static void remex_reply_u8(uint8_t op, uint8_t seq, uint8_t status, uint8_t value) {
+void remex_reply_u8(uint8_t op, uint8_t seq, uint8_t status, uint8_t value) {
   if (remex_tx_header(op, seq, status, 1)) return;
   remex_tx(&value, 1);
 }
 
 /* discard the rest of a request's payload and send an error */
-static void remex_fail(uint8_t op, uint8_t seq, uint32_t remaining, uint8_t status) {
+void remex_fail(uint8_t op, uint8_t seq, uint32_t remaining, uint8_t status) {
   if (remex_skip(remaining)) return;
   remex_reply(op, seq, status);
 }
@@ -273,7 +272,7 @@ static uint8_t remex_state_flags(void) {
 }
 
 static void remex_send_hello(uint8_t seq, const uint8_t *nonce) {
-  uint8_t p[16];
+  uint8_t p[20];
   uint32_t fwver = CONFIG_FWVER;
   memcpy(p, nonce, 4);
   p[4]  = REMEX_VERSION;
@@ -288,6 +287,10 @@ static void remex_send_hello(uint8_t seq, const uint8_t *nonce) {
   p[13] = (fwver >> 24) & 0xFF;
   p[14] = 0;
   p[15] = 0;
+  p[16] = REMEX_FEATURE_FS;
+  p[17] = 0;
+  p[18] = 0;
+  p[19] = 0;
   if (remex_tx_header(REMEX_OP_HELLO, seq, REMEX_OK, sizeof(p))) return;
   remex_tx(p, sizeof(p));
 }
@@ -715,6 +718,10 @@ static void remex_dispatch(uint8_t op, uint8_t seq, uint16_t len) {
       case REMEX_OP_CMD_WRITE:    op_cmd_write(op, seq, len); return;
       default: break;
     }
+    if (op >= REMEX_OP_FS_FIRST && op <= REMEX_OP_FS_LAST) {
+      remexfs_dispatch(op, seq, len);
+      return;
+    }
     if ((op & 0xF0) == REMEX_OP_READ) {
       if (op == REMEX_OP_READ) op_read_set(op, seq, len);
       else op_read_inline(op, seq, len);
@@ -743,7 +750,9 @@ void remex_reset(void) {
   remex_watcher_count = 0;
   memset(remex_sets, 0, sizeof(remex_sets));
   memset(remex_watchers, 0, sizeof(remex_watchers));
+  remex_held = 0;
   cfg_set_autosave_override(-1);
+  remexfs_reset();
 }
 
 void remex_start(const uint8_t *nonce) {
@@ -771,7 +780,8 @@ void remex_set_game_active(uint8_t active) {
 }
 
 void remex_service(void) {
-  uint8_t hdr[4];
+  uint8_t *hdr = remex_held_hdr;
+  uint8_t fs_requests = 0;
 
   if (!remex_is_active) return;
   remex_is_busy = 1;
@@ -779,11 +789,21 @@ void remex_service(void) {
   CDC_Poll();
   remex_watch_pass();
   for (int i = 0; i < REMEX_REQS_PER_SERVICE && !remex_abort && !remex_exit; i++) {
-    if (CDC_RxAvail() < sizeof(hdr)) {
-      CDC_Poll();
-      if (CDC_RxAvail() < sizeof(hdr)) break;
+    if (!remex_held) {
+      if (CDC_RxAvail() < sizeof(remex_held_hdr)) {
+        CDC_Poll();
+        if (CDC_RxAvail() < sizeof(remex_held_hdr)) break;
+      }
+      CDC_RxRead(hdr, sizeof(remex_held_hdr));
     }
-    CDC_RxRead(hdr, sizeof(hdr));
+    remex_held = 0;
+    // While a game runs, at most one filesystem request ($61-$6F) per pass,
+    // so that SD card access does not hold up the game loop: a second one
+    // waits for the next pass.
+    if (hdr[0] > REMEX_OP_FS_FIRST && hdr[0] <= REMEX_OP_FS_LAST && remex_game_active && fs_requests++) {
+      remex_held = 1;
+      break;
+    }
     remex_dispatch(hdr[0], hdr[1], hdr[2] | ((uint16_t)hdr[3] << 8));
     if (!remex_abort && !remex_exit) remex_watch_pass();
   }
