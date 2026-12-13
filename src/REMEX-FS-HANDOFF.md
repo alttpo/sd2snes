@@ -336,6 +336,38 @@ the whole link for that one read. Legacy reads are not frame-synchronized; the R
 - VGET is limited by its 2040-byte command; a Remex region set holds up to 255 regions (65280 B) in
   one request.
 
+### 8.3 Profile of the send path, 2026-12-12
+
+FXPAK Pro rev B (LPC1756, 96 MHz), firmware `remex` plus temporary DWT cycle counters (local branch
+`remex-prof`, `6f94658`, read with a temporary opcode `$7E`; not for release). ALTTP running.
+Section times exclude USB IRQ time unless marked; cycles per byte at 96 MHz.
+
+| Cost | Remex `$20` set read | Legacy GET `NORESP` + `64BDATA` |
+|---|---|---|
+| FPGA read, `sram_readblock` (`FPGA_WAIT_RDY` per byte) | 156 cyc/B | 158 cyc/B |
+| FPGA address setup, `set_mcu_addr` | 2.8 µs per 256-byte region (≈1 cyc/B) | 2.8 µs per 64-byte block (≈4 cyc/B) |
+| Copy into the transmit ring, `CDC_TxWrite` | 21.7 cyc/B | none |
+| Ring to packet copy in the USB IRQ, `cdc_tx_try` (without `USB_WriteEP`) | 14.7 cyc/B | none |
+| `USB_WriteEP` | 7.2 cyc/B | 7.2 cyc/B |
+| Total | about 203 cyc/B (2.11 µs/B) | about 178 cyc/B (1.85 µs/B) |
+
+- The two ring copies (about 36 cyc/B) are the whole difference between the protocols (8.2's
+  12%). Legacy reads the FPGA inside the USB IRQ straight into the 64-byte packet buffer.
+- The FPGA read loop is about 77% of the cost in both protocols.
+- **`sram_reliable()` takes 3.01 ms of every game loop pass** (`main.c`, 256 `sram_readlong`
+  calls; 95% of an idle pass of 3.16 ms). It is why one round trip takes about 3.1 ms in both
+  protocols, and why pipelined small requests cost about 400 µs each (8 per pass, 3.4 ms per
+  pass). It runs only to drive the ready LED there; `snes_main_loop` calls it again for auto-save.
+- A `k = 0` watcher at 6656 B: each event's read takes 12.4 ms, plus 3.0 ms of `sram_reliable`,
+  plus USB IRQ time, which fills the 16.6 ms frame.
+- Small regions: `CDC_TxWrite` has a fixed cost of about 9 µs a call (58 cyc/B at 16-byte
+  regions), and `sram_readblock` about 4.5 µs plus `set_mcu_addr`'s 2.8 µs a call.
+
+Expected gains, not yet measured: rate-limiting `sram_reliable()` in the game loop frees about
+3 ms per pass (round trips well under 1 ms, about 1.4 KiB more per watcher frame). Reading the FPGA
+straight into the ring and sending packets from the ring removes about 36 cyc/B (about 18%), for an
+estimated 8–9 KiB per frame together.
+
 ## 9. Open questions
 
 1. Uploads during MSU-1 playback: `BUSY` (spec default) or throttled SD access?
