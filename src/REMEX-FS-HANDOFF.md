@@ -304,13 +304,37 @@ pool 256, features `$00000001`. Card: 1874 MiB FAT32, 16 KiB clusters.
   `$F50000`, ALTTP in its intro, 8 s per size near the limit, 4 s elsewhere): every frame delivered up to **6656 bytes per frame**
   (60.1 events/s, 391 KiB/s). Above that frames are missed: 7168 B 96%, 7680 B 91%, 8192 B 86%,
   16 KiB 47%, 65280 B (the largest set, 255 regions) 14% of frames. Throughput levels off at about
-  400–500 KiB/s, near the bulk read rate. The misses are most likely frames where the device was still busy
-  with the previous event, which section 8.4 says are not reported in `skipped` (always 0): the host sees them only as gaps
-  in `b`.
+  400–500 KiB/s, near the bulk read rate. The misses are most likely frames where the device was
+  still busy with the previous event, which `REMEX.md` section 8.4 says are not reported in
+  `skipped` (always 0): the host sees them only as gaps in `b`.
 
 Not yet tested on hardware: the other MCU variant, `--fs` with a game running, uploads
 while a watcher runs, MSU-1 `BUSY`, DTR drop mid-write, card removal, long non-CP1252 names, and
 SNI's `DeviceRemexFilesystem` against the FXPAK.
+
+### 8.2 Read bandwidth: legacy GET/VGET against Remex, 2026-12-12
+
+Same FXPAK and firmware as 8.1, ALTTP running. Each test reads WRAM at `$F50000` back to back for
+1.5–4 s; "per frame" is the largest size whose read finishes within one frame (16.64 ms), which uses
+the whole link for that one read. Legacy reads are not frame-synchronized; the Remex watcher is.
+
+| Method | Largest read per frame | 16 B read | Large reads |
+|---|---|---|---|
+| Legacy GET, `NORESP` + `64BDATA` | 7168 B (16.11 ms) | 3.33 ms | 549 KiB/s (128 KiB) |
+| Legacy GET, response header, 512-byte blocks | 5120 B (16.12 ms) | 3.92 ms | 392 KiB/s (128 KiB) |
+| Legacy VGET, 8 × 255, `NORESP` + `64BDATA` | 4080 B, two VGETs (13.68 ms) | 3.15 ms | 283 KiB/s |
+| Remex `$20` set read | 6656 B (16.38 ms) | 3.14 ms | 483 KiB/s (65280 B) |
+| Remex `$2F` inline, pipelined | 6656 B (16.37 ms) | 3.12 ms | 460 KiB/s (128 KiB) |
+| Remex `$2F` inline, one at a time | 4096 B, two requests (14.43 ms) | 3.14 ms | 345 KiB/s |
+| Remex `k = 0` watcher (8.1) | 6656 B, every frame | pushed | about 400–500 KiB/s |
+
+- One small round trip costs about 3.1 ms in both protocols with a game running.
+- Per byte, large legacy GETs with 64-byte blocks are about 12% faster than Remex (about 1.75 µs/B
+  against 1.97 µs/B from the slopes between 8 KiB and 64 KiB). So the per-frame limit of Remex,
+  pulled or pushed, is set by its per-byte cost in the firmware, not by the watcher. Not yet
+  profiled: the copy into the CDC transmit ring (`CDC_TxWrite`) is a likely place to look.
+- VGET is limited by its 2040-byte command; a Remex region set holds up to 255 regions (65280 B) in
+  one request.
 
 ## 9. Open questions
 
