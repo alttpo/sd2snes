@@ -504,8 +504,29 @@ hid this by sending the pass's single `b` with data read later (8.4.2).
 **Change after these measurements:** watchers that share `b_addr` share one read of `b` per pass
 again, and `b` is read again only when at least 16 ms have passed since that read (SysTick time,
 `REMEX_WATCH_REREAD_MS`), that is, only when a frame may have been missed. `REMEX.md` 8.4 now says
-that an event's set may be read up to 16 ms after its `b`. Built as `1.11.2-rx4`; not yet measured.
-The emulator (`snes9x-remex` `fxpak-remex`) and `remexsim` still re-read after every event.
+that an event's set may be read up to 16 ms after its `b`.
+
+Measured as `1.11.2-rx4` (`1ca93c8`), same setup, 10 s per row. One watcher is unchanged (8704 B
+every frame; 9216 B 95.0%, 12288 B 71.5%, 16384 B 53.8%, 65280 B 13.6%; `skipped` again matches
+the missed steps). Several watchers on `$F5001A` (average / lowest watcher):
+
+| Watchers | Total | rx3 | rx4 |
+|---|---|---|---|
+| 16 | 6144 B | 99.3% / 96.6% | 99.9% / 99.8% |
+| 16 | 7168 B | 98.3% / 93.9% | 100% |
+| 16 | 8192 B | 97.0% / 93.7% | 99.9% / 99.8% |
+| 16 | 8704 B | 95.7% / 83.3% | 98.4% / 98.4% |
+| 16 | 9216 B | 93.3% | 94.5% |
+| 16 | 12288 B | 70% | 72% |
+| 4 | 8192 B | 97.7% / 93.8% | 100% / 99.8% |
+| 4 | 8704 B | 97.2% | 100% |
+| 2 | 8448 B | 98.2% / 96.4% | 100% |
+| 2 | 8704 B | 97.5% | 100% |
+
+(99.8–99.9% is the ends of the window.) 2 and 4 watchers now get every frame up to 8704 B, like one
+watcher; 16 watchers up to 8192 B (8704 B: 98.4%, probably the cost of 16 event headers). Over the
+limit all watchers lose the same frames (lowest = average). Not measured: how often a late
+watcher's set is from the frame after its `b` (the 8.4.2 test with the counter in each set).
 
 ## 9. Open questions
 
