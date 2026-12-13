@@ -376,9 +376,8 @@ Request payload (`len` = 7):
 
 Errors: `ID_RANGE` (wid or set), `ID_IN_USE` (wid), `ID_NOT_FOUND` (set), `BAD_ARGUMENT` (k, n).
 
-On success the device reads `b` once and records whether the condition currently holds (for `k = 0`,
-the value of `b`), without firing. A watcher registered partway through a matching frame therefore
-waits for the next one.
+On success the device reads `b` once and stores it, without firing. A watcher registered partway
+through a matching frame therefore waits for the next one.
 
 ### 8.2 `$41` unregister watcher
 
@@ -393,26 +392,34 @@ No payload. Always `OK`.
 The device repeats the following while idle. It runs in the game loop, the MSU-1 loop, and the menu
 loop. The menu loop sleeps 20 ms per pass, so watchers are much coarser there.
 
-1. For each distinct `b_addr` among registered watchers, read one byte.
-2. For each watcher in ascending `wid` order:
-   - With `k = 0`: if `b` differs from the value stored for the watcher, the watcher **fires**.
-     Store `b`.
-   - Otherwise `match = (b & ((1 << k) − 1)) == n`. If `match` and the watcher's previous result was
-     false, the watcher **fires**. Store `match` as the previous result.
+For each watcher, in ascending `wid` order:
 
-The trigger is edge-based: a watcher fires once per stretch of consecutive matching evaluations
-(`k ≥ 1`) or once per change of `b` (`k = 0`). With a counter that increments once per frame, that
-is once per matching frame, or once per frame for `k = 0`.
+1. Read `b`. Watchers with the same `b_addr` share one read until an event is sent; after each event
+   the device reads `b` again. So each event's `b` is current when its set is read, however long the
+   events before it in the pass took.
+2. If `b` equals the value stored for the watcher, nothing happens.
+3. Otherwise:
+   - Taking `b` as a counter that goes up by 1 per frame, count the values strictly between the
+     stored value and `b`, counting upward modulo 256, that satisfy `(v & ((1 << k) − 1)) == n` (for
+     `k = 0`, all of them). These are matching frames the device did not get to evaluate; each counts
+     as a **skip**.
+   - Store `b`.
+   - If `(b & ((1 << k) − 1)) == n` (always, for `k = 0`), the watcher **fires**.
+
+With a counter that increments once per frame, a watcher fires once per matching frame, or once
+per frame for `k = 0`, and every matching frame is either delivered or counted in `skipped`. A
+frame the device is too busy to evaluate (SD writes, MSU-1 streaming, large responses, other
+watchers' events) is counted as a skip when `b` is next read, as long as fewer than 256 frames have
+passed. If `b` is not such a counter (it jumps, or goes backwards), the watcher still fires on every
+change to a matching value, but the skip counts mean nothing.
 
 When a watcher fires:
 
 - If at least half of the device's transmit buffer (1 KiB) is free, the device reads the region set
   and sends a watcher event.
-- Otherwise the host is behind: the fire is **skipped**, and the watcher's skip count goes up by 1
-  (it stops at 255).
+- Otherwise the host is behind: the fire is skipped too, and counts as one more skip.
 
-A frame where the device is too busy to evaluate at all (SD writes, MSU-1 streaming, a large
-on-demand response) is simply missed. It is not reported as a skip.
+The skip count stops at 255.
 
 ### 8.5 `$C0` watcher event (out-of-band)
 
@@ -424,7 +431,7 @@ Payload:
 |---|---|---|
 | 0 | 1 | `wid u8` |
 | 1 | 1 | `b u8`: the value that triggered the read |
-| 2 | 1 | `skipped u8`: fires skipped since this watcher's previous event, at most 255 |
+| 2 | 1 | `skipped u8`: matching frames skipped since this watcher's previous event (section 8.4), at most 255 |
 | 3 | total size | region set data, in set order |
 
 `skipped` resets to 0 after each event.
@@ -554,7 +561,8 @@ Using these opcodes does not end the session: region sets and watchers stay in p
   `BUSY` as above, then checks the IDs, the paths and the other arguments, in that order, before it
   touches the card. Unless an opcode says otherwise, a request that fails had no effect.
 - **Blocking.** The device does not evaluate watchers or serve other requests while a filesystem
-  request runs. Frames missed this way are missed, not counted as skips (section 8.4).
+  request runs. Frames missed this way are counted as skips when the watchers next run (section
+  8.4).
 
 ### 10.2 `FRESULT` codes
 
@@ -1012,7 +1020,8 @@ Read set 0:
     → 20 01 01 00  00
     ← 20 01 00 02 01  <258 data bytes>
 
-Register watcher 0 on `b_addr = $E00100`, `k = 2`, `n = 1`, using set 0 (fires when `b & 3 == 1`):
+Register watcher 0 on `b_addr = $E00100`, `k = 2`, `n = 1`, using set 0 (fires when `b & 3 == 1`),
+while the counter is 3:
 
     → 40 02 07 00  00  00 01 E0  02  01  00
     ← 40 02 00 00 00

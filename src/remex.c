@@ -93,7 +93,7 @@ struct remex_watcher {
   uint8_t  mask;     /* 2^k - 1; 0 for k = 0, which fires on every change of b */
   uint8_t  n;
   uint8_t  set;
-  uint8_t  prev;     /* k >= 1: condition held at the last evaluation; k = 0: last b */
+  uint8_t  last;     /* b at the last evaluation (or at registration) */
   uint8_t  skipped;  /* fires skipped since the last event */
 };
 
@@ -622,8 +622,8 @@ static void op_watch_add(uint8_t op, uint8_t seq, uint16_t len) {
   w->n = n;
   w->set = set;
   w->skipped = 0;
-  // prime the edge detector: a match in progress does not fire
-  w->prev = k ? ((sram_readbyte(b_addr) & w->mask) == n) : sram_readbyte(b_addr);
+  // the current value of b does not fire, even if it matches
+  w->last = sram_readbyte(b_addr);
   w->used = 1;
   remex_sets[set].refs++;
   remex_watcher_count++;
@@ -657,49 +657,72 @@ static void op_watch_clear(uint8_t op, uint8_t seq, uint16_t len) {
   remex_reply(op, seq, REMEX_OK);
 }
 
-static void remex_watch_fire(uint8_t wid, uint8_t b) {
+static void remex_skip_add(struct remex_watcher *w, uint32_t n) {
+  uint32_t s = w->skipped + n;
+  w->skipped = s > 255 ? 255 : s;
+}
+
+/* Fire watcher wid for b: send an event, or count a skip if the host is
+   behind. Returns 1 if an event was sent. */
+static int remex_watch_fire(uint8_t wid, uint8_t b) {
   struct remex_watcher *w = &remex_watchers[wid];
   struct remex_set *set = &remex_sets[w->set];
 
   // skip rather than block when the host is behind
   if (CDC_TxFree() < CDC_TxSize() / 2) {
-    if (w->skipped < 255) w->skipped++;
-    return;
+    remex_skip_add(w, 1);
+    return 0;
   }
-  if (remex_tx_header(REMEX_OP_WATCH_EVENT, remex_oob_seq++, REMEX_OK, 3 + set->total)) return;
+  if (remex_tx_header(REMEX_OP_WATCH_EVENT, remex_oob_seq++, REMEX_OK, 3 + set->total)) return 1;
   uint8_t p[3] = { wid, b, w->skipped };
   w->skipped = 0;
-  if (remex_tx(p, 3)) return;
+  if (remex_tx(p, 3)) return 1;
   remex_tx_regions(&remex_pool[set->start], set->count);
+  return 1;
 }
 
-/* one evaluation pass over all watchers */
+/* How many values strictly between last and b, counting upward modulo 256,
+   match (v & mask) == n: the matching frames b passed over, if it counts
+   frames. */
+static uint32_t remex_watch_passed(const struct remex_watcher *w, uint8_t last, uint8_t b) {
+  uint32_t d = (uint8_t)(b - last);
+  uint32_t period = (uint32_t)w->mask + 1;
+  // first step t >= 1 with ((last + t) & mask) == n
+  uint32_t t0 = ((uint8_t)(w->n - last - 1) & w->mask) + 1;
+  if (d < 1 + t0) return 0;
+  return (d - 1 - t0) / period + 1;
+}
+
+/* One evaluation pass over all watchers, in ascending wid order. Watchers
+   with the same b_addr share one read of b until an event is sent; after
+   that b is read again, so that each event's b is current when its set is
+   read, however long earlier events took. */
 static void remex_watch_pass(void) {
-  uint8_t b[REMEX_MAX_WATCHERS];
-  uint8_t i, j;
+  uint32_t cache_addr[REMEX_MAX_WATCHERS];
+  uint8_t  cache_val[REMEX_MAX_WATCHERS];
+  uint8_t  cached = 0;
+  uint8_t  i, j;
 
   if (!remex_watcher_count) return;
-
-  // read each distinct counter address once
-  for (i = 0; i < REMEX_MAX_WATCHERS; i++) {
-    if (!remex_watchers[i].used) continue;
-    for (j = 0; j < i; j++) {
-      if (remex_watchers[j].used && remex_watchers[j].b_addr == remex_watchers[i].b_addr) break;
-    }
-    b[i] = (j < i) ? b[j] : sram_readbyte(remex_watchers[i].b_addr);
-  }
 
   for (i = 0; i < REMEX_MAX_WATCHERS && !remex_abort; i++) {
     struct remex_watcher *w = &remex_watchers[i];
     if (!w->used) continue;
-    if (!w->mask) {
-      // k = 0: every change of b
-      if (b[i] != w->prev) { w->prev = b[i]; remex_watch_fire(i, b[i]); }
-      continue;
+
+    uint8_t b;
+    for (j = 0; j < cached && cache_addr[j] != w->b_addr; j++);
+    if (j < cached) {
+      b = cache_val[j];
+    } else {
+      b = sram_readbyte(w->b_addr);
+      cache_addr[cached] = w->b_addr;
+      cache_val[cached++] = b;
     }
-    uint8_t match = ((b[i] & w->mask) == w->n);
-    if (match && !w->prev) remex_watch_fire(i, b[i]);
-    w->prev = match;
+
+    if (b == w->last) continue;
+    remex_skip_add(w, remex_watch_passed(w, w->last, b));
+    w->last = b;
+    if ((b & w->mask) == w->n && remex_watch_fire(i, b)) cached = 0;
   }
 }
 
