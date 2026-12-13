@@ -1,7 +1,7 @@
 # Remex (Retro Memory Extensions) protocol
 
-Status: draft. Implemented in `remex.c` (protocol) and `cdcuser.c` (stream transport); not yet
-tested on hardware.
+Status: draft. Implemented in `remex.c` (protocol) and `cdcuser.c` (stream transport), except
+section 10 (filesystem), which is specified but not yet implemented. Not yet tested on hardware.
 
 Remex is a framed request/response protocol for the FXPAK's USB serial port (CDC ACM). It replaces the
 legacy 512/64-byte block framing for memory access and adds:
@@ -10,7 +10,9 @@ legacy 512/64-byte block framing for memory access and adds:
 - stored *region sets* so repeated scattered reads and writes are one byte of addressing,
 - *watchers* that read a region set whenever an SNES-side counter reaches a chosen value, and send
   the data unprompted on an out-of-band channel,
-- control over SRAM auto-save.
+- control over SRAM auto-save,
+- access to the SD card's files and folders: ranged reads and writes, folder listings, stat,
+  rename and move, checksums, free space (section 10; not yet implemented).
 
 Remex runs on the same CDC port as the legacy protocol. A session starts with an escape command sent in
 legacy framing and ends with opcode `$00`, a CDC BREAK, or the port closing. The legacy protocol is
@@ -90,11 +92,14 @@ still held in the USB endpoint would be read as legacy commands.
 ### 2.4 What a reset clears
 
 Every session end clears all of the following: `$00`, BREAK, DTR drop, USB bus reset or unplug,
-device power cycle, and a stalled host (section 11).
+device power cycle, and a stalled host (section 12).
 
 - Remex receive and transmit buffers, parser state, and the expected request sequence number.
 - The out-of-band sequence number.
 - All region sets and all watchers.
+- All file and folder handles (section 10.4). Open files are closed with `f_close`, so data the
+  device has buffered for them is written to the card first. A USB unplug or power cycle cannot
+  do this.
 - The auto-save override (section 7). Auto-save returns to the config file's setting.
 - Mode returns to legacy.
 
@@ -159,16 +164,18 @@ no effect.
 | `$01` | `BAD_SEQ` | Sequence number was not the expected value. Payload: `expected u8`. |
 | `$02` | `BAD_OPCODE` | Unknown, reserved, or channel bit set. |
 | `$03` | `BAD_LENGTH` | `len` does not match the opcode's payload. |
-| `$04` | `BAD_ARGUMENT` | A field is out of range (count 0, `k` not 1–8, `n` ≥ 2^k, …). |
+| `$04` | `BAD_ARGUMENT` | A field is out of range (count 0, `k` not 1–8, `n` ≥ 2^k, a handle of the wrong kind, …). |
 | `$05` | `BAD_ADDRESS` | A region extends past `$FFFFFF`. |
-| `$06` | `ID_RANGE` | Set or watcher ID ≥ the limit reported by hello. |
-| `$07` | `ID_IN_USE` | Defining a set or registering a watcher on an ID already in use. |
-| `$08` | `ID_NOT_FOUND` | The set or watcher ID is not defined. |
+| `$06` | `ID_RANGE` | Set, watcher or handle ID ≥ the limit reported by hello or `$60`. |
+| `$07` | `ID_IN_USE` | Defining a set, registering a watcher or opening a handle on an ID already in use. |
+| `$08` | `ID_NOT_FOUND` | The set, watcher or handle ID is not defined or not open. |
 | `$09` | `SET_IN_USE` | A watcher still refers to the region set. |
-| `$0A` | `NO_RESOURCES` | The shared region pool is full. |
+| `$0A` | `NO_RESOURCES` | The shared region pool is full, or every file (or folder) slot is in use. |
 | `$0B` | `BUSY` | Temporarily not possible (for example MSU-1 streaming is active). Retry later. |
-| `$0C` | `NOT_AVAILABLE` | Not possible in the current state (for example no game with SRAM loaded). |
-| `$0D` | `IO_ERROR` | SD card operation failed. Payload: FatFs `FRESULT u8`. |
+| `$0C` | `NOT_AVAILABLE` | Not possible in the current state (for example no game with SRAM loaded, no SD card, or a device without filesystem access). |
+| `$0D` | `IO_ERROR` | SD card operation failed. Payload: `FRESULT u8` (section 10.2). |
+| `$0E` | `BAD_PATH` | A path breaks the rules of section 10.3. |
+| `$0F` | `DISK_FULL` | A write stopped early because the card is full. Payload: `written u16`. |
 
 ## 4. Opcode map
 
@@ -193,6 +200,22 @@ stored region set" and 1–15 is the number of inline regions.
 | `$42` | clear all watchers | 8.3 |
 | `$50` | read CMD space | 9.1 |
 | `$51` | write CMD space | 9.2 |
+| `$60` | filesystem info | 10.6.1 |
+| `$61` | free space | 10.6.2 |
+| `$62` | stat | 10.6.3 |
+| `$63` | make folder | 10.6.4 |
+| `$64` | remove | 10.6.5 |
+| `$65` | rename or move | 10.6.6 |
+| `$66` | set file info | 10.6.7 |
+| `$67` | close all handles | 10.7.1 |
+| `$68` | open file | 10.7.2 |
+| `$69` | close handle | 10.7.3 |
+| `$6A` | read file | 10.7.4 |
+| `$6B` | write file | 10.7.5 |
+| `$6C` | truncate file | 10.7.6 |
+| `$6D` | CRC-32 of a file range | 10.7.7 |
+| `$6E` | open folder | 10.8.1 |
+| `$6F` | read folder | 10.8.2 |
 | `$7F` | reserved for extension | |
 | `$C0` | watcher event (out-of-band) | 8.4 |
 
@@ -202,7 +225,7 @@ Every other value is unassigned and is answered with `BAD_OPCODE`.
 
 Request payload: `nonce u32` (`len` = 4).
 
-Response payload (16 bytes):
+Response payload (20 bytes):
 
 | Offset | Size | Field |
 |---|---|---|
@@ -214,6 +237,18 @@ Response payload (16 bytes):
 | 8 | 2 | `region_pool u16`: total regions shared by all region sets |
 | 10 | 4 | `fw_version u32` (`CONFIG_FWVER`) |
 | 14 | 2 | reserved, 0 |
+| 16 | 4 | `features u32`: optional opcode groups the device supports (below) |
+
+`features` bits:
+
+| Bit | Meaning |
+|---|---|
+| 0 | Filesystem opcodes `$60`–`$6F` (section 10). |
+| 1–31 | Reserved, 0. |
+
+Firmware that predates `features` sends a 16-byte payload. Hosts treat a missing field as 0, and do
+not send the opcodes of a feature whose bit is clear (the device answers them with `BAD_OPCODE`, or
+`NOT_AVAILABLE` if it knows the opcode but cannot serve it).
 
 The hello frame sent after the escape block (section 2.2) has the same payload, with `seq = $FF`.
 
@@ -488,7 +523,373 @@ To replace a routine safely:
 A routine written in one request with step 1 skipped can be overwritten while the CPU is executing
 it.
 
-## 10. Ordering guarantees
+## 10. Filesystem
+
+Opcodes `$60`–`$6F` give access to the files and folders on the FXPAK's SD card (FAT12, FAT16 or
+FAT32, through FatFs). They are available when hello's `features` bit 0 is set (section 5).
+
+The design:
+
+- Paths are absolute, UTF-8 on the wire, and checked against one set of rules (section 10.3), so a
+  host sees the same behaviour from the FXPAK and from an emulated device.
+- Files and folders are accessed through handles whose IDs the host chooses, like region set and
+  watcher IDs, so an open, its reads and its close can be pipelined without waiting.
+- Reads and writes carry their own file offset. There is no seek and no hidden file position, so
+  requests can be pipelined and repeated safely.
+- Errors from FatFs come back as `IO_ERROR` with the `FRESULT` code (section 10.2).
+
+Using these opcodes does not end the session: region sets and watchers stay in place throughout.
+
+### 10.1 Common rules
+
+- **Lengths.** A request's `len` must equal the sum of its fields, with each path counted as
+  2 + `path_len` bytes. Otherwise the response is `BAD_LENGTH`.
+- **No card.** If no SD card is mounted, every opcode other than `$60`, `$67` and `$69` responds
+  `NOT_AVAILABLE`. A device that does not offer filesystem access (hello `features` bit 0 clear)
+  may answer all of them with `NOT_AVAILABLE` or `BAD_OPCODE`.
+- **MSU-1.** While MSU-1 audio or data streaming is active, every opcode other than `$60`, `$67`
+  and `$69` responds `BUSY`, so that SD access cannot starve the MSU-1 buffers. `$60` reports this
+  state.
+- **Order of checks.** After the checks of section 3.3, the device answers `NOT_AVAILABLE` or
+  `BUSY` as above, then checks the IDs, the paths and the other arguments, in that order, before it
+  touches the card. Unless an opcode says otherwise, a request that fails had no effect.
+- **Blocking.** The device does not evaluate watchers or serve other requests while a filesystem
+  request runs. Frames missed this way are missed, not counted as skips (section 8.4).
+
+### 10.2 `FRESULT` codes
+
+`IO_ERROR` carries one of these values. The numbers are fixed by this specification, whatever FatFs
+version the firmware uses, and an emulated device maps its host's errors onto them.
+
+| Value | Name | Typical cause |
+|---|---|---|
+| 1 | `FR_DISK_ERR` | The card failed a read or write. |
+| 2 | `FR_INT_ERR` | Internal error, for example a damaged FAT. |
+| 3 | `FR_NOT_READY` | The card does not respond. |
+| 4 | `FR_NO_FILE` | The file (last path component) does not exist. |
+| 5 | `FR_NO_PATH` | A folder in the path does not exist, or is a file. |
+| 6 | `FR_INVALID_NAME` | The device's FAT layer rejected the name. |
+| 7 | `FR_DENIED` | Not allowed: the file is read-only, the folder is not empty, a file was opened as a folder or the reverse, or the folder or card is full. |
+| 8 | `FR_EXIST` | The destination already exists. |
+| 9 | `FR_INVALID_OBJECT` | The handle's file or folder became invalid (for example the card was replaced). |
+| 10 | `FR_WRITE_PROTECTED` | The card is write-protected. |
+| 13 | `FR_NO_FILESYSTEM` | The card has no FAT volume. |
+| 16 | `FR_LOCKED` | The file is open elsewhere (section 10.9). |
+| 18 | `FR_TOO_MANY_OPEN_FILES` | The FAT layer's lock table is full. |
+
+Hosts treat any other value as a generic I/O error.
+
+### 10.3 Paths
+
+A path is sent as `path_len u16` followed by `path_len` bytes of UTF-8, without a terminator.
+
+- It is absolute: it starts with `/`, and `/` separates its components. `/` alone is the root
+  folder. A trailing `/` is not allowed. The device never uses or changes a current folder.
+- Each component is 1–255 characters long. It must not be `.` or `..`, and must not end with a
+  space or a dot (FAT drops those silently, so two different names would mean the same file).
+- These characters are not allowed: U+0000–U+001F, U+007F, and `"` `*` `:` `<` `>` `?` `\` `|`.
+- Every character must be one that code page 1252 can represent: the firmware's FAT layer stores
+  names in that code page. This covers ASCII, Latin-1 (U+00A0–U+00FF), and the CP1252 characters
+  at `$80`–`$9F` (such as `€`, `‘`, `’`, `“`, `”`, `…`, `–`, `—`, `™`).
+- The whole path, after conversion to CP1252 (one byte per character), is at most `max_path`
+  bytes (`$60`, section 10.6.1).
+- Invalid UTF-8 (overlong forms, surrogates, truncated sequences) is not allowed.
+
+A path that breaks any of these rules gets `BAD_PATH`. The root `/` is accepted by `$62`, `$6E` and
+as the parent of other paths, and gets `BAD_PATH` from `$63`, `$64`, `$65`, `$66` and `$68`.
+
+Names match case-insensitively, as on FAT: `/ROMS/Zelda.SFC` and `/roms/zelda.sfc` are the same
+file. New files and folders keep the case the host gave.
+
+Names in responses are UTF-8 too.
+
+### 10.4 Handles
+
+A handle refers to an open file or an open folder. Handle IDs are `0` … `max_handles − 1`, one ID
+space shared by files and folders. At most `max_files` files and `max_dirs` folders can be open at
+once (all three limits come from `$60`).
+
+- Opening on an ID already in use: `ID_IN_USE`. On an ID ≥ `max_handles`: `ID_RANGE`.
+- Opening a file while `max_files` files are open, or a folder while `max_dirs` folders are open:
+  `NO_RESOURCES`.
+- Using an ID that is not open: `ID_NOT_FOUND`. Using a folder handle where a file handle is
+  needed, or the reverse: `BAD_ARGUMENT`.
+- Handles last until `$69`, `$67`, or the end of the session (section 2.4).
+
+Because handles are opened in request order, a host can pipeline open, reads or writes, and close on
+a fresh ID without waiting for responses. If the open fails, the requests that use the handle fail
+with `ID_NOT_FOUND`. A host must pipeline this way only on an ID that is free by then (never opened,
+or closed by an earlier request): if the open fails with `ID_IN_USE`, the requests after it act on
+the handle that was already open.
+
+### 10.5 Entry record
+
+`$62` and `$6F` describe a file or folder with this record:
+
+| Offset | Size | Field |
+|---|---|---|
+| 0 | 4 | `size u32`: file size in bytes; 0 for a folder |
+| 4 | 2 | `fdate u16`: FAT date of the last modification |
+| 6 | 2 | `ftime u16`: FAT time of the last modification |
+| 8 | 1 | `attr u8`: FAT attributes |
+| 9 | 1 | `flags u8`: bit 0 = `name` is the 8.3 short name (below); other bits 0 |
+| 10 | 2 | `name_len u16` |
+| 12 | `name_len` | `name`, UTF-8 |
+
+`fdate`: bits 15–9 year − 1980, bits 8–5 month (1–12), bits 4–0 day (1–31). `ftime`: bits 15–11
+hour, bits 10–5 minute, bits 4–0 seconds / 2. Both are local time, as the FXPAK's clock keeps it,
+with no time zone. A value of 0 means unknown.
+
+`attr`: `$01` read-only, `$02` hidden, `$04` system, `$10` folder, `$20` archive. Other bits are 0.
+
+`name` is the long name. If the long name has characters that CP1252 cannot represent (the card was
+written by a computer), the device sends the 8.3 short name instead (for example `SONGNA~1.PCM`) and
+sets `flags` bit 0. The short name is a valid path component for every other opcode.
+
+The longest record is 12 + 765 bytes (255 characters of up to 3 UTF-8 bytes each).
+
+### 10.6 Path operations
+
+#### 10.6.1 `$60` filesystem info
+
+No payload. Never `BUSY`, and `NOT_AVAILABLE` only from a device without filesystem access.
+
+Response payload (12 bytes):
+
+| Offset | Size | Field |
+|---|---|---|
+| 0 | 1 | `max_handles u8`: handle IDs are `0` … `max_handles − 1` |
+| 1 | 1 | `max_files u8`: files open at once |
+| 2 | 1 | `max_dirs u8`: folders open at once |
+| 3 | 1 | `state u8`: bit 0 = card mounted, bit 1 = MSU-1 streaming active (opcodes answer `BUSY`) |
+| 4 | 2 | `max_path u16`: longest path, in CP1252 bytes (section 10.3) |
+| 6 | 2 | `max_io u16`: most bytes per `$6A` read or `$6B` write |
+| 8 | 4 | `max_crc u32`: most bytes per `$6D` request |
+
+Hosts must use the reported values. Planned values for the first firmware: 8 handles, 2 files,
+2 folders, `max_path` 255, `max_io` 4096, `max_crc` 65536.
+
+#### 10.6.2 `$61` free space
+
+No payload. Response payload (12 bytes): `cluster_bytes u32`, `total_clusters u32`,
+`free_clusters u32`.
+
+The first `$61` after the card is mounted can take several seconds: the device counts the free
+clusters by reading the whole FAT. Later ones are fast. Hosts should allow for this in their
+timeouts.
+
+#### 10.6.3 `$62` stat
+
+Request payload: path. Response payload: the entry record (section 10.5) of the file or folder.
+`name` is the name as stored on the card, which may differ in case from the request. For `/`, the
+record has `attr = $10`, `size`, `fdate` and `ftime` 0, and an empty name.
+
+Errors: `BAD_PATH`, `IO_ERROR` (`FR_NO_FILE`, `FR_NO_PATH`, …).
+
+#### 10.6.4 `$63` make folder
+
+Request payload: `flags u8`, then the path.
+
+| `flags` bit | Meaning |
+|---|---|
+| 0 | Succeed if the folder already exists. Without it, an existing folder gives `IO_ERROR` `FR_EXIST`. |
+| 1 | Create missing parent folders too. Without it, a missing parent gives `IO_ERROR` `FR_NO_PATH`. |
+| 2–7 | Must be 0 (`BAD_ARGUMENT`). |
+
+An existing file at the path gives `IO_ERROR` `FR_EXIST` in all cases. With bit 1, parents are
+created one at a time from the root down; if one fails, the folders created before it remain.
+
+#### 10.6.5 `$64` remove
+
+Request payload: the path. Removes a file, or a folder that is empty. The device never removes
+folders recursively: a host removes the contents first.
+
+Errors: `BAD_PATH`, `IO_ERROR` (`FR_NO_FILE`, `FR_DENIED` for a non-empty folder or a read-only
+entry, `FR_LOCKED` for an open file).
+
+#### 10.6.6 `$65` rename or move
+
+Request payload: `flags u8`, the source path, then the destination path.
+
+Renames a file or folder, or moves it to another folder (the destination's parent must exist). Only
+the folder entry changes; file data is not copied.
+
+| `flags` bit | Meaning |
+|---|---|
+| 0 | Replace: if the destination is an existing file, remove it first. |
+| 1–7 | Must be 0 (`BAD_ARGUMENT`). |
+
+- Without bit 0, an existing destination gives `IO_ERROR` `FR_EXIST`. An existing folder is never
+  replaced (`FR_EXIST`), and a read-only file is not either (`FR_DENIED`).
+- Replacing is not atomic: the device removes the destination, then renames. If the rename fails,
+  the destination is already gone.
+- A destination that names the same entry with different case changes only the case of its name.
+- Moving a folder into itself or one of its own subfolders gives `BAD_PATH`.
+- An open file cannot be renamed, moved or replaced (`IO_ERROR` `FR_LOCKED`).
+
+#### 10.6.7 `$66` set file info
+
+Request payload (`len` = 9 + `path_len`):
+
+| Offset | Size | Field |
+|---|---|---|
+| 0 | 1 | `flags u8`: bit 0 = set `fdate`/`ftime`, bit 1 = set attributes; other bits must be 0 |
+| 1 | 2 | `fdate u16` |
+| 3 | 2 | `ftime u16` |
+| 5 | 1 | `attr u8`: new values of the attribute bits selected by `attr_mask` |
+| 6 | 1 | `attr_mask u8`: which attributes to change; only `$01`, `$02`, `$04` and `$20` may be set |
+| 7 | 2+ | path |
+
+The device stores `fdate` and `ftime` as given; the host is responsible for valid values.
+
+Errors: `BAD_ARGUMENT` (flags, or other bits in `attr_mask`), `BAD_PATH`, `IO_ERROR`.
+
+### 10.7 Files
+
+#### 10.7.1 `$67` close all handles
+
+No payload. Closes every open file and folder, as `$69` would, and always responds `OK`, even if a
+flush fails. Never `BUSY`.
+
+#### 10.7.2 `$68` open file
+
+Request payload: `fid u8`, `mode u8`, then the path. Response payload: `size u32`, the file's size
+after opening.
+
+| `mode` bits | Meaning |
+|---|---|
+| 0 | Read access (`$6A`, `$6D`). |
+| 1 | Write access (`$6B`, `$6C`). |
+| 3–2 | What to do about an existing or missing file: `0` = open an existing file (`FR_NO_FILE` if missing); `1` = create a new file (`FR_EXIST` if it exists); `2` = create the file, or truncate it to 0 bytes if it exists; `3` = open the file, or create it if missing. |
+| 7–4 | Must be 0. |
+
+`mode` must have bit 0 or bit 1 set, and values 1–3 of bits 3–2 need bit 1. Otherwise
+`BAD_ARGUMENT`.
+
+Errors: `ID_RANGE`, `ID_IN_USE`, `NO_RESOURCES`, `BAD_ARGUMENT`, `BAD_PATH`, `IO_ERROR`
+(`FR_NO_FILE`, `FR_NO_PATH`, `FR_EXIST`, `FR_DENIED` for a folder or a read-only file opened for
+writing, `FR_LOCKED`, …).
+
+#### 10.7.3 `$69` close handle
+
+Request payload: `id u8`. Closes a file or folder handle. For a file opened for writing, data
+the device still holds is written to the card first, and the file's modification time is set.
+
+The ID is freed even when the flush fails; the response is then `IO_ERROR`, and the end of the
+file's data may not have been written.
+
+Errors: `ID_RANGE`, `ID_NOT_FOUND`, `IO_ERROR`.
+
+#### 10.7.4 `$6A` read file
+
+Request payload (`len` = 7): `fid u8`, `offset u32`, `count u16`.
+
+Response payload: the file's bytes from `offset`, at most `count` of them. Fewer are sent when the
+file ends first, and none when `offset` is at or past the end.
+
+Errors: `ID_RANGE`, `ID_NOT_FOUND`, `BAD_ARGUMENT` (not a file, not opened for reading, `count` 0
+or > `max_io`), `IO_ERROR`.
+
+#### 10.7.5 `$6B` write file
+
+Request payload: `fid u8`, `flags u8`, `offset u32`, then the data. `len` = 6 + data size, and the
+data size must be 1 … `max_io` (`BAD_LENGTH` otherwise).
+
+`flags` bit 0: after writing, flush the file to the card (as `$69` does, but keep it open). Other
+bits must be 0.
+
+Writes the data at `offset`, extending the file if the data goes past its end. `offset` must be at
+most the current file size: a write cannot leave a gap (`BAD_ARGUMENT`), since on FAT the gap
+would hold whatever data the card held there before. `offset` + data size must not exceed
+`$FFFFFFFF` (`BAD_ARGUMENT`).
+
+The device checks the handle, its mode and `offset` before writing anything. After that, the data is
+written as it arrives:
+
+- If the card fills up, the response is `DISK_FULL` with `written u16`, the number of bytes
+  written. The file has grown by those bytes.
+- After an `IO_ERROR`, some of the data may have been written.
+
+Errors: `ID_RANGE`, `ID_NOT_FOUND`, `BAD_LENGTH`, `BAD_ARGUMENT` (not a file, not opened for
+writing, flags, offset), `DISK_FULL`, `IO_ERROR`.
+
+Writes are fastest when `offset` and the data size are multiples of 512.
+
+#### 10.7.6 `$6C` truncate file
+
+Request payload (`len` = 5): `fid u8`, `size u32`. Shortens the file to `size` bytes, which must be
+at most its current size (`BAD_ARGUMENT`); the file cannot be extended this way.
+
+Errors: `ID_RANGE`, `ID_NOT_FOUND`, `BAD_ARGUMENT` (not a file, not opened for writing, size),
+`IO_ERROR`.
+
+#### 10.7.7 `$6D` CRC-32 of a file range
+
+Request payload (`len` = 13): `fid u8`, `offset u32`, `length u32`, `crc_in u32`.
+
+Response payload: `crc u32`, the CRC-32 of the file's bytes `offset` … `offset + length − 1`,
+continued from `crc_in`.
+
+The CRC is the common CRC-32 (zlib, PNG, Ethernet: polynomial `$04C11DB7`, reflected, initial value
+and final XOR `$FFFFFFFF`), with the same continuation as zlib's `crc32(crc_in, data, length)`:
+`crc_in` = 0 starts a new CRC, and feeding a result back in as `crc_in` for the next range gives the
+CRC of both ranges together. So a host checks a whole file in pieces of up to `max_crc` bytes
+without reading it over USB. With `length` = 0 the response is `crc_in`.
+
+Errors: `ID_RANGE`, `ID_NOT_FOUND`, `BAD_ARGUMENT` (not a file, not opened for reading, `length` >
+`max_crc`, or the range extends past the end of the file), `IO_ERROR`.
+
+### 10.8 Folders
+
+#### 10.8.1 `$6E` open folder
+
+Request payload: `did u8`, then the path of a folder (`/` for the root).
+
+Errors: `ID_RANGE`, `ID_IN_USE`, `NO_RESOURCES`, `BAD_PATH`, `IO_ERROR` (`FR_NO_PATH`, also for a
+path that names a file).
+
+#### 10.8.2 `$6F` read folder
+
+Request payload (`len` = 3): `did u8`, `max_bytes u16`. `max_bytes` must be at least 778, room for
+the longest record (`BAD_ARGUMENT` otherwise).
+
+Response payload: `count u8`, then `count` entry records (section 10.5), at most `max_bytes` bytes
+in total. The device sends as many of the folder's next entries as fit, up to 255. `count` = 0 means
+the folder has no more entries; the handle stays open until it is closed.
+
+- Entries come in the order they are stored on the card, not sorted.
+- `.`, `..` and the volume label are never included. Hidden and system entries are included, with
+  their attributes.
+- If the folder changes while the handle is open, added or removed entries may or may not be
+  listed.
+
+Errors: `ID_RANGE`, `ID_NOT_FOUND`, `BAD_ARGUMENT` (not a folder, `max_bytes`), `IO_ERROR`.
+
+### 10.9 Interaction with the running firmware
+
+- **Locking.** A file may be open for reading by any number of handles, or for writing by one, and
+  not both. This includes files the firmware itself has open, such as a running MSU-1 game's
+  `.msu` and `.pcm` files. Opening a file against these rules, and removing, renaming or replacing
+  an open file, gives `IO_ERROR` `FR_LOCKED`.
+- **The running game.** The game runs from the FXPAK's memory: changing or removing its ROM file
+  does not affect it until it is loaded again. Its `.srm` file is not kept open, so it can be
+  written, but the firmware's next SRAM save (auto-save, reset or return to the menu) overwrites
+  it. To change a running game's save, write SRAM through memory writes (`$E00000`) and `$03`.
+- **The menu** may show a folder's old contents until it reads the folder again.
+- **Interrupted sessions.** If the session ends (section 2.4), open files are closed and keep what
+  was written to them. A host that must not leave a partial file behind writes to a temporary name,
+  closes it, checks it with `$6D`, and then moves it over the real name with `$65` and the replace
+  flag.
+
+### 10.10 Host notes
+
+- To transfer a file, open it, pipeline `$6A` or `$6B` requests of `max_io` bytes, and close it.
+  Keeping a few requests in flight is enough to keep USB busy.
+- Requests that touch the card can take a long time: `$61` the first time, and `$69` or `$6B` while
+  the card is busy writing. The device does not count this against the stall timeout (section 12),
+  and hosts should allow several seconds before they give up on a response.
+
+## 11. Ordering guarantees
 
 1. On-demand responses arrive in request order, one per request.
 2. Frames never interleave.
@@ -497,7 +898,7 @@ it.
 5. The out-of-band `seq` increases by exactly 1 per out-of-band frame. A gap means lost data; the
    host should reset the session.
 
-## 11. Flow control and host requirements
+## 12. Flow control and host requirements
 
 - The host may pipeline any number of requests. When the device's receive buffer is full, it stops
   accepting USB OUT packets (NAK), and host writes block until there is room.
@@ -508,13 +909,14 @@ it.
   in the middle of a request, for 1 second, the device ends the session (as for BREAK). While the
   device waits, the game loop is blocked: SRAM auto-save and the SNES reset button wait too.
 - The device handles up to 8 requests per pass of its main loop, evaluating watchers between
-  requests.
+  requests. While a game is running, at most one of them is a filesystem request (`$61`–`$6F`),
+  so that SD card access does not hold up the game loop.
 - The device sends a partly filled USB packet as soon as it has nothing more to send. It does not
   wait to fill 64 bytes.
 - On a protocol error the host cannot recover from (for example an out-of-band `seq` gap or an
   unexpected `op`), the host should BREAK and enter Remex again.
 
-## 12. Firmware requirements
+## 13. Firmware requirements
 
 These address bugs in the legacy implementation and apply to the Remex implementation:
 
@@ -533,7 +935,7 @@ These address bugs in the legacy implementation and apply to the Remex implement
 4. **Bounded work per pass.** The main loop handles at most one request and one watcher evaluation
    pass per iteration, so requests, watchers, MSU-1 refills and auto-save all make progress.
 
-## 13. Emulated devices
+## 14. Emulated devices
 
 An emulator may offer a Remex device to hosts on a TCP connection instead of a serial port. The byte
 stream on the connection is exactly the serial port's, and serial port events map as follows:
@@ -552,7 +954,46 @@ and closing without disturbing a session. Port 24940 is the conventional default
 Hosts enter Remex as in section 2.2, with the reconnect standing in for `Break()`. An emulator need
 not implement legacy commands other than the escape block.
 
-## 14. Example
+### 14.1 Filesystem on an emulated device
+
+An emulated device serves the filesystem opcodes (section 10) from one folder on the host computer,
+which its user chooses for this purpose (ROMs, MSU-1 files). That folder is the root `/`. With no
+folder configured, the device clears hello `features` bit 0 and answers `$60`–`$6F` with
+`NOT_AVAILABLE`. It never falls back to another folder, such as the current folder or the ROM's.
+
+The device must not give access to anything outside that folder:
+
+- Every path is checked against section 10.3 before it is used. This already excludes `..`,
+  drive letters, `\` and alternate data streams (`:`).
+- Paths are resolved one component at a time from the root folder. Symbolic links, Windows
+  junctions and other reparse points, and anything that is neither a regular file nor a folder
+  (devices, FIFOs, sockets), are treated as if they did not exist: they are left out of folder
+  listings, and a path through them gives `FR_NO_FILE` or `FR_NO_PATH`. The root folder itself is
+  resolved once, when the device starts, and may be a link.
+- `/` cannot be removed, renamed or replaced (`BAD_PATH`, section 10.3).
+
+So that hosts see FAT behaviour, the device also:
+
+- matches names case-insensitively, also on a case-sensitive host filesystem, and keeps the case
+  given for new names;
+- limits files to `$FFFFFFFF` bytes;
+- reports modification times as FAT local date and time (2-second resolution), and attributes
+  from the host's (folder, read-only, and hidden on Windows);
+- applies the locking rules of section 10.9 among its own handles;
+- reports free space from the host volume, in clusters of 32 KiB, limited to `$FFFFFFFF` clusters;
+- maps host errors to the `FRESULT` codes of section 10.2.
+
+Differences from the FXPAK, which hosts may see:
+
+- Names that cannot be represented under the rules of section 10.3 have no 8.3 short name to fall
+  back on: they are left out of folder listings, and `flags` bit 0 of an entry record is never set.
+- Windows device names (`CON`, `PRN`, `AUX`, `NUL`, `COM1`–`COM9`, `LPT1`–`LPT9`, in any case and
+  with any extension) give `BAD_PATH` on every host platform. The FXPAK allows them.
+- The host may refuse operations that FAT allows, such as writing to a file another program holds
+  open; these give `FR_DENIED` or `FR_LOCKED`.
+- MSU-1 is not emulated, so the opcodes never answer `BUSY`.
+
+## 15. Example
 
 All bytes in hex. The session has just been entered.
 
