@@ -35,10 +35,18 @@ int remex_active(void);
 /* the protocol handler is running (a reset must wait until it returns) */
 int remex_busy(void);
 
-/* handle received requests and evaluate watchers; called from usbint_handler */
-void remex_service(void);
+/* handle received requests and evaluate watchers; called from usbint_handler.
+   Returns a command for the loop that called it, as usbint_handler does:
+   SNES_CMD_RESET, SNES_CMD_RESET_TO_MENU, SNES_CMD_GAMELOOP (a ROM was
+   loaded and started), or 0. The service stops after a request that returns
+   one, so that later requests are handled after the loop has acted on it. */
+int remex_service(void);
 
-/* tell the protocol whether a game is running (for SRAM sync) */
+/* what the main loop is running: the menu, a game, or a game in the MSU-1
+   loop (for SRAM sync, BOOT and INFO) */
+#define REMEX_IN_MENU          (0)
+#define REMEX_IN_GAME          (1)
+#define REMEX_IN_MSU1_GAME     (2)
 void remex_set_game_active(uint8_t active);
 
 #endif

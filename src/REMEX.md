@@ -1,7 +1,7 @@
 # Remex (Retro Memory Extensions) protocol
 
-Status: draft. Implemented in `remex.c` (protocol) and `cdcuser.c` (stream transport), except
-section 10 (filesystem), which is specified but not yet implemented. Not yet tested on hardware.
+Status: draft. Implemented in `remex.c` (protocol), `remexfs.c` (filesystem) and `cdcuser.c`
+(stream transport). Tested on an FXPAK Pro (LPC1756), except section 15.
 
 Remex is a framed request/response protocol for the FXPAK's USB serial port (CDC ACM). It replaces the
 legacy 512/64-byte block framing for memory access and adds:
@@ -12,7 +12,9 @@ legacy 512/64-byte block framing for memory access and adds:
   the data unprompted on an out-of-band channel,
 - control over SRAM auto-save,
 - access to the SD card's files and folders: ranged reads and writes, folder listings, stat,
-  rename and move, checksums, free space (section 10; not yet implemented).
+  rename and move, checksums, free space (section 10),
+- the legacy protocol's console control and device information: reset the game, return to the
+  menu, boot a ROM file, and read the firmware version, device name and running ROM (section 15).
 
 Remex runs on the same CDC port as the legacy protocol. A session starts with an escape command sent in
 legacy framing and ends with opcode `$00`, a CDC BREAK, or the port closing. The legacy protocol is
@@ -188,6 +190,10 @@ stored region set" and 1–15 is the number of inline regions.
 | `$01` | hello | 5 |
 | `$02` | auto-save control | 7.1 |
 | `$03` | sync SRAM now | 7.2 |
+| `$04` | device information | 15.1 |
+| `$05` | reset the SNES | 15.2 |
+| `$06` | return to the menu | 15.3 |
+| `$07` | boot a ROM file | 15.4 |
 | `$10` | define region set | 6.1 |
 | `$11` | free region set | 6.2 |
 | `$12` | clear all region sets | 6.3 |
@@ -244,7 +250,11 @@ Response payload (20 bytes):
 | Bit | Meaning |
 |---|---|
 | 0 | Filesystem opcodes `$60`–`$6F` (section 10). |
-| 1–31 | Reserved, 0. |
+| 1 | `$04` device information (section 15.1). |
+| 2 | `$05` reset the SNES (section 15.2). |
+| 3 | `$06` return to the menu (section 15.3). |
+| 4 | `$07` boot a ROM file (section 15.4). |
+| 5–31 | Reserved, 0. |
 
 Firmware that predates `features` sends a 16-byte payload. Hosts treat a missing field as 0, and do
 not send the opcodes of a feature whose bit is clear (the device answers them with `BAD_OPCODE`, or
@@ -1008,7 +1018,111 @@ Differences from the FXPAK, which hosts may see:
   open; these give `FR_DENIED` or `FR_LOCKED`.
 - MSU-1 is not emulated, so the opcodes never answer `BUSY`.
 
-## 15. Example
+### 14.2 Console control on an emulated device
+
+An emulator has no menu. It offers section 15 as follows:
+
+- `$04`: `fw_version` is the one hello reports; `fpga_features` and `config` are 0. `state` bit 0
+  is set while a ROM is loaded. The version string is the emulator's version, and the device name
+  names the emulator. The ROM path is the loaded ROM's path inside the folder of section 14.1, or
+  just its file name, without a leading `/`, when it lies outside that folder; with no ROM loaded
+  it is empty.
+- `$05` resets the emulated SNES (a soft reset, as the emulator's own reset command). With no ROM
+  loaded it answers `NOT_AVAILABLE`.
+- `$06` is not offered: hello `features` bit 3 is clear, and the device answers `NOT_AVAILABLE`.
+- `$07` loads the file from the folder of section 14.1 as opening it in the emulator does, saving
+  the current game's SRAM first. With no folder configured, `features` bit 4 is clear and the
+  device answers `NOT_AVAILABLE`. If the emulator cannot load the file after the checks pass, it is
+  left with no ROM loaded, and the response is `IO_ERROR` `FR_INT_ERR`.
+- The emulator answers `$05` and `$07` after it has acted. If its user interface is busy (a modal
+  dialog) and does not take the request within 5 s, the answer is `BUSY` and nothing happens.
+
+## 15. Console control and device information
+
+These opcodes do what the legacy commands `INFO`, `RESET`, `MENU_RESET` and `BOOT` do, without
+leaving the session: region sets, watchers and open handles stay in place throughout, and keep
+working in the menu and in the new game. Each is offered when its hello `features` bit is set
+(section 5).
+
+The device acts on `$05`, `$06` and `$07` before it handles the requests that follow them, so a
+request pipelined after one of them sees the console after the reset or the boot. Watchers keep
+running: their counter bytes and region sets refer to FXPAK memory, which now belongs to the menu
+or the new game.
+
+### 15.1 `$04` device information
+
+No payload. Response payload:
+
+| Offset | Size | Field |
+|---|---|---|
+| 0 | 4 | `fw_version u32` (`CONFIG_FWVER`, as in hello) |
+| 4 | 2 | `fpga_features u16`: the FPGA feature enable bits in use (legacy `INFO` bytes 6–7) |
+| 6 | 2 | `config u16`: bit 0 = in-game hook enabled, bit 1 = in-game savestates enabled (legacy `INFO` bytes 10–11) |
+| 8 | 1 | `state u8`: bit 0 = a game is running (clear while the menu runs), bit 1 = the game uses MSU-1 |
+| 9 | 1 | reserved, 0 |
+| 10 | 1 | `version_len u8` |
+| 11 | `version_len` | firmware version string, ASCII, for example `1.11.2` |
+| | 1 | `name_len u8` |
+| | `name_len` | device name, ASCII, for example `FXPAK PRO STM32` or `sd2snes Mk.III` |
+| | 2 | `rom_len u16` |
+| | `rom_len` | path of the ROM file the device loaded last, UTF-8 (section 10.3 describes paths). While the menu runs, this is the menu's own file (`/sd2snes/m3nu.bin` on an FXPAK Pro). |
+
+Errors: none besides `BAD_LENGTH`.
+
+### 15.2 `$05` reset the SNES
+
+No payload. Resets the SNES, as the reset button does: the running game (or the menu) starts again
+from its reset vector. The game's memory and SRAM stay as they are.
+
+The response is sent before the reset happens.
+
+Errors: none besides `BAD_LENGTH`.
+
+### 15.3 `$06` return to the menu
+
+No payload. Ends the running game as a long press of the reset button does: the device saves the
+game's SRAM to its `.srm` file (if it has SRAM), then loads and starts the menu. While the menu runs
+already, this does nothing.
+
+The response is sent before the device returns to the menu. The requests that follow are handled
+once the menu runs, about 1 s later.
+
+Errors: none besides `BAD_LENGTH`.
+
+### 15.4 `$07` boot a ROM file
+
+Request payload: `flags u8`, then `path` (section 10.3). `flags` must be 0; it is reserved for
+options such as the legacy command's hold in reset.
+
+Loads the ROM file at `path` and starts it, as choosing it in the menu does: the device loads its
+SRAM from the `.srm` file, its cheats, and its MSU-1 files, adds it to the menu's recent games, and
+releases the SNES from reset into it. If a game is running, the device saves that game's SRAM first.
+
+From an MSU-1 game, the device first returns to the menu (as `$06` does), and loads the new ROM from
+there. This takes about 1 s longer.
+
+The response is sent once the new game is running, or the load has failed. Loading takes up to a
+few seconds for a large ROM; hosts should allow 10 s.
+
+Errors, in this order:
+
+- `BAD_LENGTH`.
+- `NOT_AVAILABLE`: no SD card, or a device without filesystem access.
+- `BAD_PATH`: the path breaks the rules of section 10.3, or is `/`.
+- `BAD_ARGUMENT`: `flags` is not 0.
+- `IO_ERROR` with `FRESULT u8`: there is no such file or folder (`FR_NO_FILE`, `FR_NO_PATH`).
+- `BAD_ARGUMENT`: the path names a folder, or a file whose name has no extension (the device
+  derives the `.srm` and `.msu` names from it).
+- `IO_ERROR` with `FRESULT u8`: the file cannot be opened for reading, for example `FR_LOCKED` while
+  a handle has it open for writing (section 10.9).
+- `BAD_ARGUMENT`: the file is empty.
+
+Up to here, the request has no effect, and the running game or the menu continues. If the load
+fails after the device has started it (`IO_ERROR`; for example a Game Boy ROM without the Super Game
+Boy files the firmware needs), the device returns to the menu: the SNES is reset, and the game that
+ran before does not continue.
+
+## 16. Example
 
 All bytes in hex. The session has just been entered.
 

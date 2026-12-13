@@ -328,7 +328,20 @@ int msu1_loop() {
       snes_set_mcu_cmd(0);
     }
     cli_entrycheck();
-    if (!cmd) { cmd = usbint_handler(); }
+    if (!cmd) {
+      /* resets requested over USB */
+      switch(usbint_handler()) {
+        case SNES_CMD_RESET:
+          msu_res = SNES_RESET_SHORT;
+          snes_reset_pulse();
+          break;
+        case SNES_CMD_RESET_TO_MENU:
+          msu_res = SNES_RESET_LONG;
+          break;
+        default:
+          break;
+      }
+    }
 
     fpga_status_now = fpga_status();
 

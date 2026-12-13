@@ -24,6 +24,9 @@
 /* handle a request $60-$6F; the 4-byte header has been read */
 void remexfs_dispatch(uint8_t op, uint8_t seq, uint16_t len);
 
+/* handle a request $07 (boot); the 4-byte header has been read */
+void remexfs_boot(uint8_t op, uint8_t seq, uint16_t len);
+
 /* close every open file and folder (session end) */
 void remexfs_reset(void);
 

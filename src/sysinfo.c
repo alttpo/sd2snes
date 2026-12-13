@@ -23,17 +23,21 @@ extern cfg_t CFG;
 
 static uint32_t sd_tacc_max, sd_tacc_avg;
 
-void sysinfo_loop() {
+/* returns a command from the USB handler that ended the loop (a reset, or
+   SNES_CMD_GAMELOOP for a ROM booted over USB), or 0 */
+int sysinfo_loop() {
+  int usb_cmd = 0;
   sd_tacc_max = 0;
   sd_tacc_avg = 0;
   int sd_measured = 0;
   echo_mcu_cmd();
-  while(snes_get_mcu_cmd() == SNES_CMD_SYSINFO) {
+  while(snes_get_mcu_cmd() == SNES_CMD_SYSINFO && !usb_cmd) {
     sd_measured = write_sysinfo(sd_measured);
     delay_ms(100);
-    usbint_handler();
+    usb_cmd = usbint_handler();
   }
   echo_mcu_cmd();
+  return usb_cmd;
 }
 
 int write_sysinfo(int sd_measured) {

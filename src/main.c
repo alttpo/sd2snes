@@ -310,8 +310,10 @@ int main(void) {
           break;
         case SNES_CMD_SYSINFO:
           /* go to sysinfo loop */
-          sysinfo_loop();
-          cmd=0; /* stay in menu loop */
+          cmd = sysinfo_loop();
+          if(cmd == SNES_CMD_RESET) snes_reset_pulse();
+          /* a ROM booted over USB: enter the game loop. Else stay in menu loop */
+          if(cmd != SNES_CMD_GAMELOOP) cmd = 0;
           break;
         case SNES_CMD_LOADSPC:
           /* load SPC file */
@@ -468,10 +470,12 @@ int main(void) {
     printf("loaded %lu bytes\n", filesize);
     printf("cmd was %x, going to snes main loop\n", cmd);
 
+    /* a ROM booted over USB while a game runs starts here too */
+game_start:
     /* clear SNES cmd */
     snes_set_mcu_cmd(0);
 
-    remex_set_game_active(1);
+    remex_set_game_active(romprops.has_msu1 ? REMEX_IN_MSU1_GAME : REMEX_IN_GAME);
     if(romprops.has_msu1) {
       while(!msu1_loop());
       prepare_reset();
@@ -486,8 +490,11 @@ int main(void) {
     while(fpga_test() == FPGA_TEST_TOKEN) {
       cli_entrycheck();
       //usb upload/boot/lock  
-      usb_cmd |= usbint_handler();
-      if (usb_cmd == SNES_CMD_GAMELOOP) usb_cmd = 0;
+      int usb_res = usbint_handler();
+      // a new ROM was loaded and started: enter the game loop (or the MSU-1
+      // loop) for it from the top
+      if (usb_res == SNES_CMD_GAMELOOP) goto game_start;
+      if (usb_res) usb_cmd = usb_res;
 
 //        sleep_ms(250);
       // sram_reliable() only drives the ready LED here (snes_main_loop checks
@@ -514,47 +521,52 @@ int main(void) {
       } else {
         if (resetState == SNES_RESET_SHORT) resetButtonState = 1;
         
-        if(getticks() > loop_ticks + 25) {
-          loop_ticks = getticks();
+        // a reset requested over USB is done at once, before the USB
+        // handler takes the requests that follow it
+        if(usb_cmd || getticks() > loop_ticks + 25) {
+          uint8_t cmd_from_usb = 0;
+          if(usb_cmd) {
+            // the USB command goes first. A command the SNES posted (such as
+            // the reset hook's after a reset) stays in its register for the
+            // next pass, and neither cancels the other.
+            cmd = usb_cmd;
+            usb_cmd = 0;
+            cmd_from_usb = 1;
+          } else {
+            loop_ticks = getticks();
  //         sram_reliable();
-          printf("%s ", get_cic_statename(get_cic_state()));
-          cmd=snes_main_loop();
-          if (usb_cmd && !cmd) cmd = usb_cmd;
+            printf("%s ", get_cic_statename(get_cic_state()));
+            cmd=snes_main_loop();
+          }
           if(cmd) {
             printf("snes loop cmd=%02x\n", cmd);
             switch(cmd) {
               case SNES_CMD_RESET_LOOP_PASS:
               case SNES_CMD_RESET_LOOP_FAIL:
-                usb_cmd = 0;
                 snes_reset_loop();
                 break;
               case SNES_CMD_RESET:
-                usb_cmd = 0;
                 // also force full ROM reset if we used button combination
                 resetButtonState = 1;
                 snes_reset_pulse();
                 break;
               case SNES_CMD_RESET_TO_MENU:
-                usb_cmd = 0;
                 prepare_reset();
                 goto snes_loop_out;
               case SNES_CMD_SAVESTATE:
-                usb_cmd = 0;
                 save_backup_state();
                 break;
               case SNES_CMD_LOADSTATE:
-                usb_cmd = 0;
                 load_backup_state();
                 break;
               case SNES_CMD_COMBO_TRANSITION:
-                usb_cmd = 0;
                 load_rom(file_lfn, SRAM_ROM_ADDR, LOADROM_WITH_COMBO | LOADROM_WITH_RESET);
                 break;
               default:
                 printf("unknown cmd: %02x\n", cmd);
                 break;
             }
-            snes_set_mcu_cmd(0);
+            if(!cmd_from_usb) snes_set_mcu_cmd(0);
           }
         }
       }

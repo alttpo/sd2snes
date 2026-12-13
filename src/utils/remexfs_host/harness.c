@@ -4,7 +4,8 @@
 
    Only what the filesystem tests need is here: entering the session (the
    escape block, as snes9x's emulated FXPAK takes it), $00 exit, $01 hello,
-   and $60-$6F. Reconnecting stands in for BREAK and ends the session.
+   $60-$6F, and $07 boot, which runs the firmware's checks (remexfs_boot) and
+   then only logs the path instead of loading a ROM (remex_boot below). Reconnecting stands in for BREAK and ends the session.
 */
 
 #include <arpa/inet.h>
@@ -34,6 +35,19 @@ volatile enum diskstates disk_state = DISK_OK;
 snes_romprops_t romprops;
 int is_msu_free_to_save(void) { return 1; }
 int remex_game_running(void) { return 0; }
+
+/* fileops.c, for remexfs_boot */
+FRESULT file_res;
+static FIL file_handle;
+void file_open(const uint8_t *filename, BYTE flags) { file_res = f_open(&file_handle, (const TCHAR *)filename, flags); }
+void file_close(void) { file_res = f_close(&file_handle); }
+
+/* $07 after its checks passed: no SNES here, so the boot only replies OK
+   and logs the path */
+void remex_boot(uint8_t op, uint8_t seq, const char *path) {
+  fprintf(stderr, "remexfs_host: boot %s\n", path);
+  remex_reply(op, seq, REMEX_OK);
+}
 
 /*****************************************************************************
  * the card: an image file
@@ -142,7 +156,7 @@ static void send_hello(uint8_t seq, const uint8_t *nonce) {
   p[4] = 1;      /* version */
   p[7] = 0x01;   /* auto-save enabled */
   memcpy(p + 10, "HOST", 4);
-  p[16] = REMEX_FEATURE_FS;
+  p[16] = REMEX_FEATURE_FS | REMEX_FEATURE_BOOT;
   if (!remex_tx_header(0x01, seq, REMEX_OK, sizeof(p))) remex_tx(p, sizeof(p));
 }
 
@@ -174,6 +188,8 @@ static int session(void) {
     } else if (op == 0x01 && len == 4) {
       uint8_t nonce[4];
       if (!remex_rx(nonce, 4)) send_hello(seq, nonce);
+    } else if (op == 0x07) {
+      remexfs_boot(op, seq, len);
     } else if (op >= 0x60 && op <= 0x6F) {
       remexfs_dispatch(op, seq, len);
     } else {

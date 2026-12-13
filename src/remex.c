@@ -33,10 +33,14 @@
 #include "led.h"
 #include "timer.h"
 #include "cdcuser.h"
+#include "fpga.h"
+#include "fpga_spi.h"
 #include "usbinterface.h"
+#include "version.h"
 #include "remex.h"
 #include "remex_int.h"
 #include "remexfs.h"
+#include "remexpath.h"
 
 #define REMEX_VERSION          (1)
 #define REMEX_MAX_SETS         (32)
@@ -57,6 +61,10 @@
 #define REMEX_OP_HELLO         (0x01)
 #define REMEX_OP_AUTOSAVE      (0x02)
 #define REMEX_OP_SYNC_SRAM     (0x03)
+#define REMEX_OP_INFO          (0x04)
+#define REMEX_OP_RESET         (0x05)
+#define REMEX_OP_MENU_RESET    (0x06)
+#define REMEX_OP_BOOT          (0x07)
 #define REMEX_OP_SET_DEFINE    (0x10)
 #define REMEX_OP_SET_FREE      (0x11)
 #define REMEX_OP_SET_CLEAR     (0x12)
@@ -102,6 +110,7 @@ struct remex_watcher {
 };
 
 extern snes_romprops_t romprops;
+extern cfg_t CFG;
 
 static uint8_t remex_is_active = 0;
 static uint8_t remex_is_busy = 0;
@@ -109,7 +118,10 @@ static uint8_t remex_abort = 0;      /* stop the current operation: session ends
 static uint8_t remex_exit = 0;       /* $00 handled: session ends */
 static uint8_t remex_expect_seq = 0;
 static uint8_t remex_oob_seq = 0;
-static uint8_t remex_game_active = 0;
+static uint8_t remex_game_active = REMEX_IN_MENU;
+/* the command for the main loop that the current pass produced (a reset or
+   a ROM started), returned by remex_service */
+static int remex_cmd = 0;
 static uint8_t remex_watcher_count = 0;
 /* a request header read but held for the next pass (the per-pass limit on
    filesystem requests) */
@@ -125,6 +137,8 @@ static struct remex_watcher remex_watchers[REMEX_MAX_WATCHERS] IN_AHBRAM;
 
 /* data staging for memory reads and writes */
 static uint8_t remex_buf[256] IN_AHBRAM;
+/* current_filename before a boot, restored if the ROM fails to load */
+static char remex_prev_rom[258] IN_AHBRAM;
 
 static inline uint32_t region_addr(remex_region_t r) {
   return r & 0xFFFFFF;
@@ -308,7 +322,8 @@ static void remex_send_hello(uint8_t seq, const uint8_t *nonce) {
   p[13] = (fwver >> 24) & 0xFF;
   p[14] = 0;
   p[15] = 0;
-  p[16] = REMEX_FEATURE_FS;
+  p[16] = REMEX_FEATURE_FS | REMEX_FEATURE_INFO | REMEX_FEATURE_RESET
+        | REMEX_FEATURE_MENU_RESET | REMEX_FEATURE_BOOT;
   p[17] = 0;
   p[18] = 0;
   p[19] = 0;
@@ -371,6 +386,117 @@ static void op_sync_sram(uint8_t op, uint8_t seq, uint16_t len) {
     return;
   }
   autosave_mark_saved();
+  remex_reply(op, seq, REMEX_OK);
+}
+
+/*****************************************************************************
+ * console control and device information
+ *****************************************************************************/
+
+static void op_info(uint8_t op, uint8_t seq, uint16_t len) {
+  uint8_t p[10];
+  if (len) {
+    remex_fail(op, seq, len, REMEX_BAD_LENGTH);
+    return;
+  }
+  uint32_t fwver = CONFIG_FWVER;
+  uint16_t cfg = 0;
+  if (CFG.enable_ingame_hook) cfg |= 0x0001;
+  if (CFG.enable_ingame_hook && CFG.enable_ingame_savestate) cfg |= 0x0002;
+  const char *version = CONFIG_VERSION;
+  const char *name = DEVICE_NAME;
+  uint8_t version_len = strlen(version);
+  uint8_t name_len = strlen(name);
+  uint16_t rom_len = remex_utf8_len(current_filename);
+
+  p[0] = fwver & 0xFF;
+  p[1] = (fwver >> 8) & 0xFF;
+  p[2] = (fwver >> 16) & 0xFF;
+  p[3] = (fwver >> 24) & 0xFF;
+  p[4] = current_features & 0xFF;
+  p[5] = current_features >> 8;
+  p[6] = cfg & 0xFF;
+  p[7] = cfg >> 8;
+  p[8] = (remex_game_active ? 0x01 : 0) | (remex_game_active == REMEX_IN_MSU1_GAME ? 0x02 : 0);
+  p[9] = 0;
+  if (remex_tx_header(op, seq, REMEX_OK, sizeof(p) + 1 + version_len + 1 + name_len + 2 + rom_len)) return;
+  if (remex_tx(p, sizeof(p))) return;
+  if (remex_tx(&version_len, 1) || remex_tx((const uint8_t *)version, version_len)) return;
+  if (remex_tx(&name_len, 1) || remex_tx((const uint8_t *)name, name_len)) return;
+  uint8_t l[2] = { rom_len & 0xFF, rom_len >> 8 };
+  if (remex_tx(l, 2)) return;
+  // CP1252 to UTF-8 in pieces, through remex_buf
+  const char *s = current_filename;
+  while (*s) {
+    char piece[64];
+    uint8_t n = 0;
+    while (s[n] && n < sizeof(piece) - 1) { piece[n] = s[n]; n++; }
+    piece[n] = 0;
+    uint16_t out = remex_utf8_len(piece);
+    remex_utf8_put(piece, remex_buf);
+    if (remex_tx(remex_buf, out)) return;
+    s += n;
+  }
+}
+
+/* The reset itself is done by the loop that called remex_service, which
+   returns as soon as this response is queued. */
+static void op_reset(uint8_t op, uint8_t seq, uint16_t len) {
+  if (len) {
+    remex_fail(op, seq, len, REMEX_BAD_LENGTH);
+    return;
+  }
+  remex_reply(op, seq, REMEX_OK);
+  remex_cmd = SNES_CMD_RESET;
+}
+
+static void op_menu_reset(uint8_t op, uint8_t seq, uint16_t len) {
+  if (len) {
+    remex_fail(op, seq, len, REMEX_BAD_LENGTH);
+    return;
+  }
+  remex_reply(op, seq, REMEX_OK);
+  // the menu is running already: nothing to do
+  if (remex_game_active) remex_cmd = SNES_CMD_RESET_TO_MENU;
+}
+
+/* Load the ROM at path and start it, as the menu does, and as the legacy
+   BOOT does. Called from the menu, or from the game loop (not the MSU-1 loop:
+   remex_service first returns to the menu for that). The current game's SRAM
+   is saved before its memory is replaced. */
+void remex_boot(uint8_t op, uint8_t seq, const char *path) {
+  uint8_t in_game = remex_game_active;
+  strncpy(remex_prev_rom, current_filename, sizeof(remex_prev_rom) - 1);
+  remex_prev_rom[sizeof(remex_prev_rom) - 1] = 0;
+
+  assert_reset();
+  if (in_game && romprops.sramsize_bytes && fpga_test() == FPGA_TEST_TOKEN) {
+    writeled(1);
+    save_srm(file_lfn, romprops.ramsize_bytes, SRAM_SAVE_ADDR);
+    writeled(0);
+  }
+  file_res = FR_OK;
+  if (!load_rom((uint8_t *)path, 0, LOADROM_WITH_SRAM | LOADROM_WITH_FPGA)) {
+    uint8_t res = file_res ? file_res : FR_INT_ERR;
+    strcpy(current_filename, remex_prev_rom);
+    if (in_game) {
+      // The old game may be partly replaced: return to the menu. Its SRAM
+      // was saved above; do not save it again over a different size.
+      romprops.sramsize_bytes = 0;
+      remex_cmd = SNES_CMD_RESET_TO_MENU;
+    } else {
+      // the menu's memory is untouched: it starts again
+      deassert_reset();
+    }
+    remex_reply_u8(op, seq, REMEX_IO_ERROR, res);
+    return;
+  }
+  strncpy((char *)file_lfn, path, sizeof(file_lfn) - 1);
+  file_lfn[sizeof(file_lfn) - 1] = 0;
+  cfg_add_listed_game(LAST_FILE, file_lfn, true);
+  init(file_lfn);
+  deassert_reset();
+  remex_cmd = SNES_CMD_GAMELOOP;
   remex_reply(op, seq, REMEX_OK);
 }
 
@@ -771,6 +897,10 @@ static void remex_dispatch(uint8_t op, uint8_t seq, uint16_t len) {
       case REMEX_OP_HELLO:        op_hello(op, seq, len); return;
       case REMEX_OP_AUTOSAVE:     op_autosave(op, seq, len); return;
       case REMEX_OP_SYNC_SRAM:    op_sync_sram(op, seq, len); return;
+      case REMEX_OP_INFO:         op_info(op, seq, len); return;
+      case REMEX_OP_RESET:        op_reset(op, seq, len); return;
+      case REMEX_OP_MENU_RESET:   op_menu_reset(op, seq, len); return;
+      case REMEX_OP_BOOT:         remexfs_boot(op, seq, len); return;
       case REMEX_OP_SET_DEFINE:   op_set_define(op, seq, len); return;
       case REMEX_OP_SET_FREE:     op_set_free(op, seq, len); return;
       case REMEX_OP_SET_CLEAR:    op_set_clear(op, seq, len); return;
@@ -842,16 +972,17 @@ void remex_set_game_active(uint8_t active) {
   remex_game_active = active;
 }
 
-void remex_service(void) {
+int remex_service(void) {
   uint8_t *hdr = remex_held_hdr;
   uint8_t fs_requests = 0;
 
-  if (!remex_is_active) return;
+  remex_cmd = 0;
+  if (!remex_is_active) return 0;
   remex_is_busy = 1;
 
   CDC_Poll();
   remex_watch_pass();
-  for (int i = 0; i < REMEX_REQS_PER_SERVICE && !remex_abort && !remex_exit; i++) {
+  for (int i = 0; i < REMEX_REQS_PER_SERVICE && !remex_abort && !remex_exit && !remex_cmd; i++) {
     if (!remex_held) {
       if (CDC_RxAvail() < sizeof(remex_held_hdr)) {
         CDC_Poll();
@@ -867,6 +998,14 @@ void remex_service(void) {
       remex_held = 1;
       break;
     }
+    // The MSU-1 loop has the game's MSU-1 files open and streaming: a boot
+    // from there goes through the menu. The request waits; the MSU-1 loop
+    // ends, the SRAM is saved, the menu starts and the next pass handles it.
+    if (hdr[0] == REMEX_OP_BOOT && remex_game_active == REMEX_IN_MSU1_GAME) {
+      remex_held = 1;
+      remex_cmd = SNES_CMD_RESET_TO_MENU;
+      break;
+    }
     remex_dispatch(hdr[0], hdr[1], hdr[2] | ((uint16_t)hdr[3] << 8));
     if (!remex_abort && !remex_exit) remex_watch_pass();
   }
@@ -875,4 +1014,5 @@ void remex_service(void) {
   remex_is_busy = 0;
   // the reset itself is done by usbint_check_connect
   if (remex_abort || remex_exit) usbint_request_reset();
+  return remex_cmd;
 }

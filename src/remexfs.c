@@ -33,6 +33,7 @@
 #include "smc.h"
 #include "msu1.h"
 #include "crc32.h"
+#include "fileops.h"
 #include "remex_int.h"
 #include "remexfs.h"
 #include "remexpath.h"
@@ -824,6 +825,54 @@ static void op_readdir(struct rq *q) {
 /*****************************************************************************
  * dispatch
  *****************************************************************************/
+
+/*****************************************************************************
+ * $07 boot (REMEX.md section 15.4): the request and its checks; remex_boot
+ * in remex.c loads the ROM
+ *****************************************************************************/
+
+void remexfs_boot(uint8_t op, uint8_t seq, uint16_t len) {
+  struct rq q = { .op = op, .seq = seq, .left = len };
+  uint8_t flags;
+  if (rq_u8(&q, &flags)) return;
+  if (rq_path(&q, remexfs_path, 0)) return;
+  if (rq_done(&q, 1)) return;
+  if (q.bad_path) {
+    remex_reply(op, seq, REMEX_BAD_PATH);
+    return;
+  }
+  if (flags) {
+    remex_reply(op, seq, REMEX_BAD_ARGUMENT);
+    return;
+  }
+  info_begin();
+  FRESULT res = f_stat(remexfs_path, &remexfs_fi);
+  if (res != FR_OK) {
+    reply_result(&q, res);
+    return;
+  }
+  // a folder, or a name without an extension (the firmware derives the
+  // .srm/.msu names from it) cannot be booted
+  const char *name = strrchr(remexfs_path, '/') + 1;
+  if ((remexfs_fi.fattrib & AM_DIR) || !strchr(name, '.')) {
+    remex_reply(op, seq, REMEX_BAD_ARGUMENT);
+    return;
+  }
+  // a file open for writing (FR_LOCKED) fails here, before the game stops
+  file_open((uint8_t *)remexfs_path, FA_READ);
+  res = file_res;
+  file_close();
+  if (res != FR_OK) {
+    reply_result(&q, res);
+    return;
+  }
+  // nobody is writing it, so the size f_stat gave is current
+  if (!remexfs_fi.fsize) {
+    remex_reply(op, seq, REMEX_BAD_ARGUMENT);
+    return;
+  }
+  remex_boot(op, seq, remexfs_path);
+}
 
 void remexfs_dispatch(uint8_t op, uint8_t seq, uint16_t len) {
   struct rq q = { .op = op, .seq = seq, .left = len };

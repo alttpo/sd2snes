@@ -42,7 +42,11 @@ enum remex_status {
 };
 
 /* hello features */
-#define REMEX_FEATURE_FS       (1 << 0)
+#define REMEX_FEATURE_FS         (1 << 0)
+#define REMEX_FEATURE_INFO       (1 << 1)
+#define REMEX_FEATURE_RESET      (1 << 2)
+#define REMEX_FEATURE_MENU_RESET (1 << 3)
+#define REMEX_FEATURE_BOOT       (1 << 4)
 
 /* The I/O functions return non-zero when the session is ending (stall,
    BREAK): the caller then returns without sending anything more. */
@@ -65,5 +69,9 @@ void remex_end_session(void);
 
 /* a game is running (not the menu) */
 int remex_game_running(void);
+
+/* $07: load and start the ROM file at path (CP1252, already checked by
+   remexfs_boot), then reply */
+void remex_boot(uint8_t op, uint8_t seq, const char *path);
 
 #endif

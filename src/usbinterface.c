@@ -511,10 +511,10 @@ int usbint_handler(void) {
     usbint_check_connect();
 
     if (remex_active()) {
-        remex_service();
+        ret = remex_service();
         // complete an exit or a reset requested during the service
         usbint_check_connect();
-        return 0;
+        return ret;
     }
 
     switch(server_state) {

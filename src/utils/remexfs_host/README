@@ -7,7 +7,8 @@ SD card over Remex on TCP. It tests the filesystem opcodes ($60-$6F) without
 an FXPAK; it does not test USB, timing, MSU-1 or the rest of the firmware.
 
 The harness understands the escape command, $00, $01 and $60-$6F, like
-snes9x's emulated FXPAK on TCP. Reconnecting ends the session, as BREAK does.
+snes9x's emulated FXPAK on TCP, and $07 (boot): the firmware's checks of the
+request run, and then the harness only logs the path instead of loading it. Reconnecting ends the session, as BREAK does.
 The game is never running and MSU-1 never active.
 
     make -C src/utils/remexfs_host

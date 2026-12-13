@@ -21,6 +21,13 @@ PORT may also be tcp:HOST:PORT to test an emulated device such as snes9x-emunwa'
   remextest.py PORT --fs --fs-root DIR    for an emulated device whose SD card is the local folder
                                           DIR (SNES9X_FXPAK_SD_ROOT): also check that symbolic links
                                           cannot reach outside it.
+  remextest.py PORT --boot PATH           also boot the ROM file PATH on the card with $07 and check
+                                          that $04 then reports it (section 15)
+  remextest.py PORT --reset               also reset the SNES with $05
+  remextest.py PORT --menu                also return to the menu with $06 (after --boot, if given)
+
+Every run reads $04 device information and checks the error cases of $04-$07 that have no
+effect on the console (the $07 ones need the filesystem opcodes too).
 """
 import argparse
 import json
@@ -145,10 +152,10 @@ class Session:
         self.s.write(struct.pack("<BBH", op, seq, len(payload)) + payload)
         return seq
 
-    def call(self, op, payload=b""):
+    def call(self, op, payload=b"", timeout=2.0):
         seq = self.send(op, payload)
         while True:
-            rop, rseq, status, data = self.frame()
+            rop, rseq, status, data = self.frame(timeout)
             if rop & 0x80:
                 print(f"  (event during call: op={rop:02x} seq={rseq} {data[:3].hex()})")
                 continue
@@ -303,6 +310,9 @@ def main():
     ap.add_argument("--fs", action="store_true")
     ap.add_argument("--fs-root")
     ap.add_argument("--fs-only", action="store_true")
+    ap.add_argument("--boot", metavar="PATH")
+    ap.add_argument("--reset", action="store_true")
+    ap.add_argument("--menu", action="store_true")
     args = ap.parse_args()
 
     s = Session(args.port)
@@ -315,6 +325,8 @@ def main():
 
     st, data = s.call(0x01, b"\x01\x02\x03\x04")
     check("hello in session", st == 0 and data[:4] == b"\x01\x02\x03\x04")
+
+    control_tests(s, args, features)
 
     if not args.fs_only:
         memory_tests(s, args)
@@ -329,6 +341,124 @@ def main():
     st, _ = s.call(0x00)
     check("exit", st == 0)
     sys.exit(1 if check.failed else 0)
+
+
+# --- console control and device information ($04-$07, section 15) ---
+
+F_FS, F_INFO, F_RESET, F_MENU, F_BOOT = 1 << 0, 1 << 1, 1 << 2, 1 << 3, 1 << 4
+
+
+def device_info(s):
+    """$04: a dict of its fields, or None if it failed. Waits long enough for a menu reload."""
+    st, d = s.call(0x04, timeout=10)
+    if st != 0 or len(d) < 11:
+        return None
+    fwver, fpga, cfg, state = struct.unpack_from("<IHHB", d)
+    i = 10
+    vl = d[i]; version = d[i + 1:i + 1 + vl].decode("ascii", "replace"); i += 1 + vl
+    nl = d[i]; name = d[i + 1:i + 1 + nl].decode("ascii", "replace"); i += 1 + nl
+    rl = struct.unpack_from("<H", d, i)[0]; rom = d[i + 2:i + 2 + rl].decode("utf-8"); i += 2 + rl
+    return dict(fw=fwver, fpga=fpga, cfg=cfg, state=state, version=version, name=name, rom=rom, extra=len(d) - i)
+
+
+def control_tests(s, args, features):
+    if features & F_INFO:
+        info = device_info(s)
+        check("$04 device information", info is not None and info["extra"] == 0)
+        if info:
+            print(f"  fw={info['fw']:08x} fpga={info['fpga']:04x} cfg={info['cfg']:04x} state={info['state']:02x} "
+                  f"version={info['version']!r} name={info['name']!r} rom={info['rom']!r}")
+        st, _ = s.call(0x04, b"\x00")
+        check("$04 with a payload: BAD_LENGTH", st == BAD_LENGTH)
+    else:
+        print("  (hello features bit 1 clear: no $04)")
+    if features & F_RESET:
+        st, _ = s.call(0x05, b"\x00")
+        check("$05 with a payload: BAD_LENGTH (no reset)", st == BAD_LENGTH)
+    if features & F_MENU:
+        st, _ = s.call(0x06, b"\x00")
+        check("$06 with a payload: BAD_LENGTH (no menu)", st == BAD_LENGTH)
+    else:
+        st, _ = s.call(0x06)
+        check("$06 not offered: BAD_OPCODE or NOT_AVAILABLE", st in (2, 0x0C))
+
+    if features & F_BOOT:
+        boot_error_tests(s, features)
+    if args.boot:
+        if not features & F_BOOT:
+            check("hello features bit 4 ($07 boot)", False)
+        else:
+            t = time.monotonic()
+            st, data = s.call(0x07, b"\x00" + pth(args.boot), timeout=15)
+            check(f"$07 boot {args.boot} ({time.monotonic() - t:.2f} s)", st == OK)
+            if st != OK:
+                print(f"  status={st:02x} {data.hex()}")
+            # pipelined right behind the boot: handled once the game runs
+            q1 = s.send(0x07, b"\x00" + pth("/"))
+            q2 = s.send(0x04)
+            st1, _ = recv(s, 0x07, q1)
+            st2, d = recv(s, 0x04, q2)
+            check("$07 boot: next request handled after it", st1 == BAD_PATH and st2 == OK)
+            info = device_info(s) if features & F_INFO else None
+            if info:
+                check("$04 after boot: game running, ROM path", info["state"] & 1 and
+                      info["rom"].lower() == args.boot.lower())
+                print(f"  rom={info['rom']!r} state={info['state']:02x}")
+    if args.reset:
+        if not features & F_RESET:
+            check("hello features bit 2 ($05 reset)", False)
+        else:
+            st, _ = s.call(0x05)
+            st2, _ = s.call(0x04 if features & F_INFO else 0x01, b"" if features & F_INFO else b"\0\0\0\0")
+            check("$05 reset, and a request after it", st == OK and st2 == OK)
+    if args.menu:
+        if not features & F_MENU:
+            check("hello features bit 3 ($06 menu)", False)
+        else:
+            t = time.monotonic()
+            st, _ = s.call(0x06)
+            info = device_info(s) if features & F_INFO else None
+            check(f"$06 return to menu ({time.monotonic() - t:.2f} s to the next response)", st == OK)
+            if info:
+                check("$04 after $06: menu running", not info["state"] & 1)
+                print(f"  rom={info['rom']!r} state={info['state']:02x}")
+
+
+def boot_error_tests(s, features):
+    """$07 requests that fail their checks and must not affect the console."""
+    st, _ = s.call(0x07, b"\x00")
+    check("$07 short payload: BAD_LENGTH", st == BAD_LENGTH)
+    st, _ = s.call(0x07, b"\x00" + pth("/"))
+    check("$07 /: BAD_PATH", st == BAD_PATH)
+    st, _ = s.call(0x07, b"\x00" + pth("/a/"))
+    check("$07 trailing /: BAD_PATH", st == BAD_PATH)
+    st, _ = s.call(0x07, b"\x01" + pth("/remextest-no-such-file.sfc"))
+    check("$07 flags 1: BAD_ARGUMENT", st == BAD_ARGUMENT)
+    st, d = s.call(0x07, b"\x00" + pth("/remextest-no-such-file.sfc"))
+    check("$07 missing file: IO_ERROR FR_NO_FILE", io_error(st, d, FR_NO_FILE))
+    if not features & F_FS:
+        return
+    top = "/remextest-boot"
+    rmtree(s, top)
+    st, _ = s.call(0x63, bytes([0]) + pth(top))
+    if st != OK:
+        check("$63 " + top, False)
+        return
+    st, _ = s.call(0x07, b"\x00" + pth(top))
+    check("$07 folder: BAD_ARGUMENT", st == BAD_ARGUMENT)
+    write_file(s, 0, top + "/empty.sfc", b"", 4096)
+    st, _ = s.call(0x07, b"\x00" + pth(top + "/empty.sfc"))
+    check("$07 empty file: BAD_ARGUMENT", st == BAD_ARGUMENT)
+    write_file(s, 0, top + "/noext", b"\0" * 512, 4096)
+    st, _ = s.call(0x07, b"\x00" + pth(top + "/noext"))
+    check("$07 no extension: BAD_ARGUMENT", st == BAD_ARGUMENT)
+    # open for writing: locked
+    st0, _ = s.call(0x68, bytes([0, 0x0A]) + pth(top + "/locked.sfc"))
+    s.call(0x6B, bytes([0, 0]) + struct.pack("<I", 0) + b"\0" * 512)
+    st, d = s.call(0x07, b"\x00" + pth(top + "/locked.sfc"))
+    s.call(0x69, bytes([0]))
+    check("$07 file open for writing: IO_ERROR FR_LOCKED", st0 == OK and io_error(st, d, FR_LOCKED))
+    rmtree(s, top)
 
 
 # --- filesystem ($60-$6F, section 10) ---
