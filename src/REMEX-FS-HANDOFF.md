@@ -396,6 +396,63 @@ build rebased onto it (`remex-prof` `95417b1`, version `1.11.2-rx-prof2`), ALTTP
 - The remaining limit is the FPGA read loop (`FPGA_WAIT_RDY` per byte, about 1.65 µs/B), shared by
   both protocols.
 
+#### 8.4.1 Several watchers; legacy GET/VGET after the fixes
+
+Same build. `k = 0` watchers on `$F5001A`, one region set each, the total size split evenly, 5 s
+per row:
+
+| Watchers | Largest total with every frame delivered | Over the limit |
+|---|---|---|
+| 1 | 8192 B | 8704 B: 94.6% of frames |
+| 2 | 8192 B (2 × 4096) | 8704 B: 95.3% |
+| 4 | 8192 B (4 × 2048) | 8704 B: 95%; 12288 B: 67%, about 8.3 KiB per frame |
+| 8 | 8192 B (8 × 1024) | |
+| 16 | 8192 B (16 × 512) | 8704 B: 94%; 9216 B: 89%; 12288 B: 67%, about 8.2 KiB per frame |
+
+All 16 watchers fire every frame. How many watchers share the 8 KiB makes no difference. Past
+the limit every watcher loses about the same share of frames, and `skipped` stays 0.
+
+Legacy, same sweep as 8.2:
+
+| Method | Within one frame | 16 B round trip | 128 KiB reads |
+|---|---|---|---|
+| GET `NORESP` + `64BDATA` | 7680 B (was 7168) | 0.92 ms (was 3.33) | 493 KiB/s (was 549) |
+| GET with response header | 5120 B (unchanged) | 1.88 ms (was 3.92) | 362 KiB/s (was 392) |
+| VGET 8 × 255 | 6120 B, 3 VGETs (was 4080) | 0.31 ms (was 3.15) | 436 KiB/s at 32 KiB (was 283) |
+
+The lower large-read rates for GET come mostly from the profiling build: in its own counters
+(8.3, 8.4) 10 × 64 KiB GETs took 1270 ms before the fixes and 1285 ms after. Measure again on a
+build without profiling.
+
+#### 8.4.2 Watcher events interleaved with immediate requests
+
+Randomized test (seeded), 30 s per run. Four watchers on `$F5001A` (`w0`, `w1`, `w3` `k = 0`; `w2`
+`k = 2` `n = 1`), each set made of random ROM regions, the counter byte and WRAM. At the same time
+up to 12 (moderate) or 24 (heavy) requests are kept in flight, mixed at random from:
+
+- inline and `$20` reads of random ROM regions, compared byte for byte with the ROM file
+- WRAM reads
+- `$51` CMD writes, each followed in the pipeline by a `$50` read-back
+- `$01` hello with a nonce
+- an unknown opcode with a payload (must give `BAD_OPCODE` and skip the payload)
+- `$62` stat
+- `w3` removed and registered again over and over
+
+Both runs check every rule in section 11 of `REMEX.md`: responses arrive in order, frames never
+interleave (the ROM data would show it), out-of-band `seq` goes up by exactly 1, and no event
+arrives for a watcher outside its `$40`…`$41`/`$42` window.
+
+- **Moderate** (watcher sets about 0.6–1 KiB each, about 2.1 KiB per frame): 21965 responses, all
+  correct, all in order. `w0`/`w1` fired on every frame, `w2` every 4th frame with `b & 3 = 1`, no
+  `seq` gaps. Every event's copy of the counter equals `b`.
+- **Heavy** (sets about 3 KiB each, about 9 KiB per frame plus large immediate reads, more than the
+  8 KiB budget): 2773 responses. Ordering, framing, data, `seq` and the register/remove rules all
+  held. Frames were missed (`skipped` stayed 0). **The set data is often from a later frame than
+  `b`:** the event's own copy of the counter read `b + 1` for 5% of `w0` events, 25% of `w1`, 50%
+  of `w2` and 78% of `w3`, and `b + 2` for 1.4% of `w3`. Watchers that fire on the same frame are
+  read one after another in `wid` order, so when their sets together take longer than a frame,
+  the later ones read later frames' data. `REMEX.md` does not say this.
+
 ## 9. Open questions
 
 1. Uploads during MSU-1 playback: `BUSY` (spec default) or throttled SD access?
