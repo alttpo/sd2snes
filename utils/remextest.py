@@ -19,8 +19,12 @@ PORT may also be tcp:HOST:PORT to test an emulated device such as snes9x-emunwa'
                                           not run it while MSU-1 is playing.
   remextest.py PORT --fs-only             only the filesystem tests (no memory access)
   remextest.py PORT --fs --fs-root DIR    for an emulated device whose SD card is the local folder
-                                          DIR (SNES9X_FXPAK_SD_ROOT): also check that symbolic links
-                                          cannot reach outside it.
+                                          DIR (the emulator's card folder, or SNES9X_FXPAK_SD_ROOT):
+                                          also check that symbolic links cannot reach outside it.
+  remextest.py PORT --fs --fs-full        also fill the card and check DISK_FULL. Only for a card
+                                          with at most 64 MiB free, such as an emulator's with
+                                          SNES9X_FXPAK_SD_MIB=16. With --fs-root, also check that a
+                                          file put into DIR counts against the card's capacity.
   remextest.py PORT --boot PATH           also boot the ROM file PATH on the card with $07 and check
                                           that $04 then reports it (section 15)
   remextest.py PORT --reset               also reset the SNES with $05
@@ -310,6 +314,7 @@ def main():
     ap.add_argument("--fs", action="store_true")
     ap.add_argument("--fs-root")
     ap.add_argument("--fs-only", action="store_true")
+    ap.add_argument("--fs-full", action="store_true")
     ap.add_argument("--boot", metavar="PATH")
     ap.add_argument("--reset", action="store_true")
     ap.add_argument("--menu", action="store_true")
@@ -774,10 +779,71 @@ def fs_tests(s, args):
 
     if args.fs_root:
         fs_root_tests(s, args.fs_root)
+    if args.fs_full:
+        fs_full_tests(s, args.fs_root, max_io)
 
     rmtree(s, TOP)
     st, d = s.call(0x62, pth(TOP))
     check("clean up", io_error(st, d, FR_NO_FILE))
+
+
+def free_space(s):
+    st, d = s.call(0x61)
+    assert st == OK
+    return struct.unpack("<III", d)
+
+
+def fs_full_tests(s, root, max_io):
+    """Fill the card: writes stop at its free space with DISK_FULL (sections 10.7.5, 14.1)."""
+    cb, total, freec = free_space(s)
+    if freec * cb > 64 << 20:
+        check(f"--fs-full: the card has {freec * cb >> 20} MiB free, more than 64 MiB", False)
+        return
+    if root:
+        # an emulator counts files put into its folder: 3 clusters and a byte take 4
+        with open(os.path.join(root, TOP[1:], "host.bin"), "wb") as f:
+            f.write(bytes(3 * cb + 1))
+        cb2, total2, freec2 = free_space(s)
+        check("a file put into --fs-root counts against the capacity", (total2, freec2) == (total, freec - 4))
+        os.unlink(os.path.join(root, TOP[1:], "host.bin"))
+        check("and is freed when removed", free_space(s) == (cb, total, freec))
+
+    path = TOP + "/full.bin"
+    room = freec * cb
+    st, _ = s.call(0x68, bytes([0, 0x0A]) + pth(path))
+    check("open a file to fill the card", st == OK)
+    chunk = bytes(max_io)
+    off, full, bad = 0, None, []
+    t0 = time.monotonic()
+    while full is None and off <= room + cb:
+        seqs = []
+        for _ in range(64):
+            seqs.append((off, s.send(0x6B, bytes([0, 0]) + struct.pack("<I", off) + chunk)))
+            off += len(chunk)
+        for o, q in seqs:
+            st, d = recv(s, 0x6B, q)
+            if full is not None:
+                continue  # past the end of the full file: DISK_FULL or BAD_ARGUMENT
+            if st == DISK_FULL and len(d) == 2:
+                full = o + struct.unpack("<H", d)[0]
+            elif st != OK:
+                bad.append((o, st))
+    dt = time.monotonic() - t0
+    check(f"writes stop with DISK_FULL at the free space ({room >> 20} MiB, "
+          f"{(full or 0) / dt / 1024:.0f} KiB/s)" + (f"; errors {bad[:3]}" if bad else ""),
+          full == room and not bad)
+    check("$61: no free clusters", free_space(s)[2] == 0)
+    st, d = s.call(0x6B, bytes([0, 0]) + struct.pack("<I", room) + b"x")
+    check("a full card: DISK_FULL, written 0", st == DISK_FULL and d == b"\x00\x00")
+    st, _ = s.call(0x6B, bytes([0, 0]) + struct.pack("<I", 0) + b"overwrite")
+    check("a full card: overwriting works", st == OK)
+    st, _ = s.call(0x6C, bytes([0]) + struct.pack("<I", room - cb))
+    check("truncating frees a cluster", st == OK and free_space(s)[2] == 1)
+    st, _ = s.call(0x6B, bytes([0, 0]) + struct.pack("<I", room - cb) + chunk)
+    check("which can be written again", st == OK)
+    s.call(0x69, b"\x00")
+    s.call(0x64, pth(path))
+    check("removing the file frees the card", free_space(s) == (cb, total, freec))
 
 
 def fs_root_tests(s, root):

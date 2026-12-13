@@ -981,10 +981,26 @@ not implement legacy commands other than the escape block.
 
 ### 14.1 Filesystem on an emulated device
 
-An emulated device serves the filesystem opcodes (section 10) from one folder on the host computer,
-which its user chooses for this purpose (ROMs, MSU-1 files). That folder is the root `/`. With no
-folder configured, the device clears hello `features` bit 0 and answers `$60`–`$6F` with
-`NOT_AVAILABLE`. It never falls back to another folder, such as the current folder or the ROM's.
+An emulated device serves the filesystem opcodes (section 10) from a virtual SD card: one folder on
+the host computer, kept for this purpose (ROMs, MSU-1 files). That folder is the root `/`. The
+emulator keeps it in its own per-user storage and creates it on first use; it may let its user
+choose another folder instead. If the folder cannot be used, the device clears hello `features`
+bit 0 and answers `$60`–`$6F` with `NOT_AVAILABLE`. It never falls back to another folder, such as
+the current folder or the ROM's.
+
+The card has a capacity, which the emulator's user can set (snes9x: 32 GiB by default). The device
+counts the space the card's files use as FAT would: every regular file in the folder, rounded up to
+whole clusters of 32 KiB (folders count nothing; links and other special files, as below, are not
+followed or counted). Then:
+
+- `$61` reports `total_clusters` as the capacity in clusters, and `free_clusters` as the capacity
+  less the used clusters, or 0 if the files use more; never more than the host volume has free.
+- A `$6B` write that would need more clusters than are free stops at the capacity: the response is
+  `DISK_FULL` with the bytes written, as on a full card.
+- A capacity below what the folder already holds leaves the card with no free space. Nothing is
+  deleted.
+- Files can be added to or removed from the folder on the host while the device runs; they count
+  from the device's next `$61`, open for writing, or refused write at the latest.
 
 The device must not give access to anything outside that folder:
 
@@ -1005,7 +1021,7 @@ So that hosts see FAT behaviour, the device also:
 - reports modification times as FAT local date and time (2-second resolution), and attributes
   from the host's (folder, read-only, and hidden on Windows);
 - applies the locking rules of section 10.9 among its own handles;
-- reports free space from the host volume, in clusters of 32 KiB, limited to `$FFFFFFFF` clusters;
+- reports free space as above, in clusters of 32 KiB, limited to `$FFFFFFFF` clusters;
 - maps host errors to the `FRESULT` codes of section 10.2.
 
 Differences from the FXPAK, which hosts may see:
@@ -1031,7 +1047,7 @@ An emulator has no menu. It offers section 15 as follows:
   loaded it answers `NOT_AVAILABLE`.
 - `$06` is not offered: hello `features` bit 3 is clear, and the device answers `NOT_AVAILABLE`.
 - `$07` loads the file from the folder of section 14.1 as opening it in the emulator does, saving
-  the current game's SRAM first. With no folder configured, `features` bit 4 is clear and the
+  the current game's SRAM first. When the filesystem is off, `features` bit 4 is clear and the
   device answers `NOT_AVAILABLE`. If the emulator cannot load the file after the checks pass, it is
   left with no ROM loaded, and the response is `IO_ERROR` `FR_INT_ERR`.
 - The emulator answers `$05` and `$07` after it has acted. If its user interface is busy (a modal
