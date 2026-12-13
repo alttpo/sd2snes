@@ -325,7 +325,7 @@ reads a region set and sends it on the out-of-band channel.
 
 Intended use: SNES-side code (for example in the NMI exec hook) increments a frame counter, and
 `b_addr` points at its low byte. Watchers then deliver data once every 2^k frames, at a chosen phase
-`n`.
+`n`, or with `k = 0` on every frame.
 
 ### 8.1 `$40` register watcher
 
@@ -335,14 +335,15 @@ Request payload (`len` = 7):
 |---|---|---|
 | 0 | 1 | `wid u8`: watcher ID |
 | 1 | 3 | `b_addr u24` |
-| 4 | 1 | `k u8`, 1–8 |
-| 5 | 1 | `n u8`, must be < 2^k |
+| 4 | 1 | `k u8`, 0–8 |
+| 5 | 1 | `n u8`, must be < 2^k (so 0 when `k = 0`) |
 | 6 | 1 | `set u8`: region set to read |
 
 Errors: `ID_RANGE` (wid or set), `ID_IN_USE` (wid), `ID_NOT_FOUND` (set), `BAD_ARGUMENT` (k, n).
 
-On success the device reads `b` once and records whether the condition currently holds, without
-firing. A watcher registered partway through a matching frame therefore waits for the next one.
+On success the device reads `b` once and records whether the condition currently holds (for `k = 0`,
+the value of `b`), without firing. A watcher registered partway through a matching frame therefore
+waits for the next one.
 
 ### 8.2 `$41` unregister watcher
 
@@ -359,12 +360,14 @@ loop. The menu loop sleeps 20 ms per pass, so watchers are much coarser there.
 
 1. For each distinct `b_addr` among registered watchers, read one byte.
 2. For each watcher in ascending `wid` order:
-   - `match = (b & ((1 << k) − 1)) == n`
-   - If `match` and the watcher's previous result was false, the watcher **fires**.
-   - Store `match` as the previous result.
+   - With `k = 0`: if `b` differs from the value stored for the watcher, the watcher **fires**.
+     Store `b`.
+   - Otherwise `match = (b & ((1 << k) − 1)) == n`. If `match` and the watcher's previous result was
+     false, the watcher **fires**. Store `match` as the previous result.
 
-The trigger is edge-based: a watcher fires once per stretch of consecutive matching evaluations.
-With a counter that increments once per frame, that is once per matching frame.
+The trigger is edge-based: a watcher fires once per stretch of consecutive matching evaluations
+(`k ≥ 1`) or once per change of `b` (`k = 0`). With a counter that increments once per frame, that
+is once per matching frame, or once per frame for `k = 0`.
 
 When a watcher fires:
 
