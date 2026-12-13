@@ -4,7 +4,7 @@
 Requires pyserial (pip install pyserial) for a serial PORT.
 
 PORT may also be tcp:HOST:PORT to test an emulated device such as snes9x-remex's
-(SNES9X_REMEX_PORT=PORT), which listens on 127.0.0.1.
+(on 127.0.0.1:24940 by default; snes9x's [Remex] Port setting or SNES9X_REMEX_PORT changes it).
 
   remextest.py PORT                       basic checks: hello, region sets, reads, errors, exit
   remextest.py PORT --watch ADDR K N      also register a watcher on counter byte ADDR (hex FXPAK
@@ -46,7 +46,7 @@ import zlib
 
 class TcpPort:
     """The subset of serial.Serial used here, over a TCP connection to an emulated FXPAK such as
-    snes9x-remex's (SNES9X_REMEX_PORT). Connecting opens the port, closing it drops DTR, and a
+    snes9x-remex's (127.0.0.1:24940 by default). Connecting opens the port, closing it drops DTR, and a
     BREAK is a reconnect: each resets the device."""
 
     def __init__(self, host, port, timeout=0.05):
