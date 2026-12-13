@@ -58,6 +58,8 @@ uint32_t CDC_RxRead     (uint8_t *dst, uint32_t n);
 uint32_t CDC_TxFree     (void);
 uint32_t CDC_TxSize     (void);
 uint32_t CDC_TxWrite    (const uint8_t *src, uint32_t n);
+uint8_t *CDC_TxReserve  (uint32_t want, uint32_t *n);
+void     CDC_TxCommit   (uint32_t n);
 void     CDC_TxFlush    (void);
 uint32_t CDC_TxIdle     (void);
 

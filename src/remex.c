@@ -234,18 +234,35 @@ static int remex_rx_fixed(uint8_t op, uint8_t seq, uint16_t len, uint8_t *dst, u
   return remex_rx(dst, want);
 }
 
+/* send size bytes of FPGA memory at addr, read straight into the transmit
+   ring */
+static int remex_tx_mem(uint32_t addr, uint32_t size) {
+  tick_t last = getticks();
+  while (size) {
+    if (remex_should_stop()) return -1;
+    uint32_t n;
+    uint8_t *dst = CDC_TxReserve(size, &n);
+    if (n) {
+      sram_readblock(dst, addr, n);
+      CDC_TxCommit(n);
+      addr += n;
+      size -= n;
+      last = getticks();
+      continue;
+    }
+    CDC_Poll();
+    if ((tick_t)(getticks() - last) > REMEX_STALL_TICKS) {
+      remex_abort = 1;
+      return -1;
+    }
+  }
+  return 0;
+}
+
 /* send the bytes of a list of regions */
 static int remex_tx_regions(const remex_region_t *regions, uint8_t count) {
   for (uint8_t i = 0; i < count; i++) {
-    uint32_t addr = region_addr(regions[i]);
-    uint16_t size = region_size(regions[i]);
-    while (size) {
-      uint16_t chunk = size < sizeof(remex_buf) ? size : sizeof(remex_buf);
-      sram_readblock(remex_buf, addr, chunk);
-      if (remex_tx(remex_buf, chunk)) return -1;
-      addr += chunk;
-      size -= chunk;
-    }
+    if (remex_tx_mem(region_addr(regions[i]), region_size(regions[i]))) return -1;
   }
   return 0;
 }

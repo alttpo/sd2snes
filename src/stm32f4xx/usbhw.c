@@ -573,9 +573,12 @@ uint32_t USB_WriteEP (uint32_t EPNum, uint8_t *pData, uint32_t cnt) {
   DBG_USBHW printf("DTXFSTS=%08lx\n", dtxfsts);
   while((USB_OTG_FS_EP->IN_Endpoint[EPNum].DTXFSTS & USB_OTG_DTXFSTS_INEPTFSAV) < cnt32);
 
+  // pData need not be word aligned (see the LPC175x USB_WriteEP)
   while(cnt32--) {
-    DBG_USBHW printf("tx %08lx\n", *pData32);
-    USB_OTG_FS_FIFO->FIFO[EPNum].FIFOData[0] = *pData32++;
+    uint32_t w = ((const struct __attribute__((packed)) { uint32_t v; } *)pData32)->v;
+    DBG_USBHW printf("tx %08lx\n", w);
+    USB_OTG_FS_FIFO->FIFO[EPNum].FIFOData[0] = w;
+    pData32++;
   }
   DBG_USBHW printf("DTXFSTS=%08lx\n", dtxfsts);
   return cnt;

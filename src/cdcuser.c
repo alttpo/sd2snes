@@ -68,7 +68,7 @@ static uint8_t           cdc_rx_ring[CDC_RX_RING_SIZE] IN_AHBRAM;
 static volatile uint32_t cdc_rx_head = 0;   /* written by the USB IRQ */
 static volatile uint32_t cdc_rx_tail = 0;   /* written by the main loop */
 
-static uint8_t           cdc_tx_ring[CDC_TX_RING_SIZE] IN_AHBRAM;
+static uint8_t           cdc_tx_ring[CDC_TX_RING_SIZE] IN_AHBRAM __attribute__ ((aligned(4)));
 static volatile uint32_t cdc_tx_head = 0;   /* written by the main loop */
 static volatile uint32_t cdc_tx_tail = 0;   /* written by the USB IRQ */
 static uint32_t          cdc_tx_pkt[USB_CDC_BUFINSIZE / 4] IN_AHBRAM;
@@ -569,14 +569,23 @@ static void cdc_tx_try(void) {
   tail  = cdc_tx_tail;
   avail = cdc_tx_head - tail;
   if (avail >= USB_CDC_BUFINSIZE || (avail && cdc_tx_flush)) {
+    uint32_t off = tail & (CDC_TX_RING_SIZE - 1);
+    uint8_t *src;
     n = (avail < USB_CDC_BUFINSIZE) ? avail : USB_CDC_BUFINSIZE;
-    for (i = 0; i < n; i++) {
-      pkt[i] = cdc_tx_ring[(tail + i) & (CDC_TX_RING_SIZE - 1)];
+    if (off + n <= CDC_TX_RING_SIZE) {
+      // USB_WriteEP copies into the endpoint before it returns, so the
+      // packet can go straight from the ring
+      src = &cdc_tx_ring[off];
+    } else {
+      for (i = 0; i < n; i++) {
+        pkt[i] = cdc_tx_ring[(tail + i) & (CDC_TX_RING_SIZE - 1)];
+      }
+      src = pkt;
     }
-    cdc_tx_tail = tail + n;
     cdc_tx_zlp  = (n == USB_CDC_BUFINSIZE);
     cdc_tx_busy = 1;
-    USB_WriteEP(CDC_DEP_IN, pkt, n);
+    USB_WriteEP(CDC_DEP_IN, src, n);
+    cdc_tx_tail = tail + n;
   } else if (!avail && cdc_tx_flush) {
     if (cdc_tx_zlp) {
       // end the host's transfer after a full-size packet
@@ -665,6 +674,33 @@ uint32_t CDC_TxWrite(const uint8_t *src, uint32_t n) {
   // start sending as soon as a full packet is queued
   if (!cdc_tx_busy && (head + n - cdc_tx_tail) >= USB_CDC_BUFINSIZE) CDC_Poll();
   return n;
+}
+
+/* Contiguous free space at the head of the transmit ring, for filling in
+   place (then CDC_TxCommit). Returns the space and its size in *n, or n = 0
+   if it is smaller than min(want, CDC_TX_MIN_RESERVE) and could grow by
+   waiting: a space cut short by the end of the ring is always returned. */
+#define CDC_TX_MIN_RESERVE (256)
+uint8_t *CDC_TxReserve(uint32_t want, uint32_t *n) {
+  uint32_t head = cdc_tx_head;
+  uint32_t off = head & (CDC_TX_RING_SIZE - 1);
+  uint32_t space = CDC_TX_RING_SIZE - (head - cdc_tx_tail);
+  uint32_t contig = CDC_TX_RING_SIZE - off;
+  uint32_t min = want < CDC_TX_MIN_RESERVE ? want : CDC_TX_MIN_RESERVE;
+  uint32_t got = space < contig ? space : contig;
+  if (got > want) got = want;
+  if (got < min && got < contig) got = 0;
+  *n = got;
+  return &cdc_tx_ring[off];
+}
+
+/* Queue n bytes written in place at the space CDC_TxReserve returned. */
+void CDC_TxCommit(uint32_t n) {
+  uint32_t head = cdc_tx_head + n;
+  __asm__ volatile ("" ::: "memory");
+  cdc_tx_head = head;
+  // start sending as soon as a full packet is queued
+  if (!cdc_tx_busy && (head - cdc_tx_tail) >= USB_CDC_BUFINSIZE) CDC_Poll();
 }
 
 /* Allow the queued bytes to go out in a partial packet. */

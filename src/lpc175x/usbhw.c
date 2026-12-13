@@ -490,8 +490,11 @@ uint32_t USB_WriteEP (uint32_t EPNum, uint8_t *pData, uint32_t cnt) {
 
   LPC_USB->USBTxPLen = cnt;
 
+  // pData need not be word aligned: Remex sends packets from any offset in
+  // its transmit ring. The packed type keeps the compiler to single loads,
+  // which the Cortex-M3 allows unaligned.
   for (n = 0; n < (cnt + 3) / 4; n++) {
-    LPC_USB->USBTxData = *((uint32_t *)pData);
+    LPC_USB->USBTxData = ((const struct __attribute__((packed)) { uint32_t v; } *)pData)->v;
     pData += 4;
   }
   LPC_USB->USBCtrl = 0;
