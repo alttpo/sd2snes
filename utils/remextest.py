@@ -3,8 +3,8 @@
 
 Requires pyserial (pip install pyserial) for a serial PORT.
 
-PORT may also be tcp:HOST:PORT to test an emulated device such as snes9x-emunwa's
-(SNES9X_FXPAK_PORT=PORT), which listens on 127.0.0.1.
+PORT may also be tcp:HOST:PORT to test an emulated device such as snes9x-remex's
+(SNES9X_REMEX_PORT=PORT), which listens on 127.0.0.1.
 
   remextest.py PORT                       basic checks: hello, region sets, reads, errors, exit
   remextest.py PORT --watch ADDR K N      also register a watcher on counter byte ADDR (hex FXPAK
@@ -19,11 +19,11 @@ PORT may also be tcp:HOST:PORT to test an emulated device such as snes9x-emunwa'
                                           not run it while MSU-1 is playing.
   remextest.py PORT --fs-only             only the filesystem tests (no memory access)
   remextest.py PORT --fs --fs-root DIR    for an emulated device whose SD card is the local folder
-                                          DIR (the emulator's card folder, or SNES9X_FXPAK_SD_ROOT):
+                                          DIR (the emulator's card folder, or SNES9X_REMEX_SD_ROOT):
                                           also check that symbolic links cannot reach outside it.
   remextest.py PORT --fs --fs-full        also fill the card and check DISK_FULL. Only for a card
                                           with at most 64 MiB free, such as an emulator's with
-                                          SNES9X_FXPAK_SD_MIB=16. With --fs-root, also check that a
+                                          SNES9X_REMEX_SD_MIB=16. With --fs-root, also check that a
                                           file put into DIR counts against the card's capacity.
   remextest.py PORT --boot PATH           also boot the ROM file PATH on the card with $07 and check
                                           that $04 then reports it (section 15)
@@ -46,7 +46,7 @@ import zlib
 
 class TcpPort:
     """The subset of serial.Serial used here, over a TCP connection to an emulated FXPAK such as
-    snes9x-emunwa's (SNES9X_FXPAK_PORT). Connecting opens the port, closing it drops DTR, and a
+    snes9x-remex's (SNES9X_REMEX_PORT). Connecting opens the port, closing it drops DTR, and a
     BREAK is a reconnect: each resets the device."""
 
     def __init__(self, host, port, timeout=0.05):
