@@ -453,6 +453,60 @@ arrives for a watcher outside its `$40`…`$41`/`$42` window.
   read one after another in `wid` order, so when their sets together take longer than a frame,
   the later ones read later frames' data. `REMEX.md` does not say this.
 
+### 8.5 Without profiling, watcher rule "option 2", 2026-12-13
+
+FXPAK Pro rev B (LPC1756), firmware `1.11.2-rx3` = `remex` `32dec34` (the send-path fixes of 8.4
+plus the watcher rule of `REMEX.md` 8.4 as of that commit: `b` read again after every event, passed
+frames counted as skips), no profiling code. ALTTP running (booted with legacy BOOT). Same scripts
+as 8.2–8.4. `remextest.py` memory tests pass (100 pipelined 272-byte reads in 52 ms, 50 sequential
+16-byte reads 0.27 ms each, bulk 524 KiB/s).
+
+ALTTP's counter `$7E001A` is bumped by the game's main loop and stops on lag frames: it ran at
+58.8–59.2 per second in the intro, so "frames" below counts steps of the counter.
+
+| Measurement | 8.4 (profiling build) | `1.11.2-rx3` |
+|---|---|---|
+| 16-byte Remex read, round trip | 0.24–0.28 ms | 0.21 ms (`$20` set), 0.27 ms (inline, one at a time) |
+| One `k = 0` watcher, every frame delivered | 8192 B | **8704 B** (10 s runs; 9216 B: 95%) |
+| `$20` set / pipelined inline read within one frame | 7680 B | **8448 B** (16.35 / 16.52 ms; 8704 B: 16.95 ms) |
+| Inline reads one at a time, within one frame | | 7680 B (8192 B: 16.98 ms) |
+| `$20` 65280 B reads | 493 KiB/s | 520 KiB/s |
+| Pipelined inline 128 KiB reads | | 512 KiB/s |
+| Legacy GET `NORESP` + `64BDATA` within one frame | 7680 B | **8192 B** (16.56 ms) |
+| Legacy GET `NORESP` + `64BDATA`, 16 B / 128 KiB | 0.92 ms / 493 KiB/s | 0.91 ms / 518 KiB/s |
+| Legacy GET with response header within one frame | 5120 B | **5632 B** (16.26 ms) |
+| Legacy GET with response header, 16 B / 128 KiB | 1.88 ms / 362 KiB/s | 1.83 ms / 373 KiB/s |
+| Legacy VGET within one frame | 6120 B (3 VGETs) | 6120 B (8160 B: 17.34 ms) |
+| Legacy VGET, 16 B / bulk | 0.31 ms / 436 KiB/s | 0.31 ms / 459 KiB/s |
+
+The gains over 8.4 come from dropping the profiling counters. Both protocols remain limited by
+the FPGA read loop, about 500 KiB/s.
+
+**`skipped` works on hardware.** One `k = 0` watcher, 10 s per size: every missed counter step was
+reported in `skipped` (16384 B: 117 missed, 118 skipped; 65280 B: 254 missed, 255 skipped; 12288
+B: 81 / 82; 9216 B: 13 / 14; the differences of one are the ends of the window).
+
+**Several watchers on the same counter lost frames earlier than with the old rule:**
+
+| Watchers | Every frame delivered | Over that (average / lowest watcher) |
+|---|---|---|
+| 1 | 8704 B | 9216 B: 95% |
+| 2 | 7168 B (2 × 3584) | 8192 B: 99.5%; 8448 B: 98.2% / 96.4% |
+| 4 | 6144 B | 7168 B: 99.0% / 96.4%; 8192 B: 97.7% / 93.8%; 12288 B: 71% |
+| 16 | about 4–5 KiB | 5120 B: 99.7%; 6656 B: 99.1% / 96.8%; 8192 B: 97.0% / 93.7%; 12288 B: 70% |
+
+16 × 16 B, 16 × 256 B and 2 × 1024 B were clean (99.8%, the window's ends). With the old rule (b
+read once per pass, 8.4.1) 16 × 512 B = 8192 B arrived on every frame. Likely cause: a late watcher
+in a long pass re-reads `b` 10–14 ms after the counter changed, and because the game bumps the
+counter at uneven times, it sometimes has already moved twice, which counts a skip. The old rule
+hid this by sending the pass's single `b` with data read later (8.4.2).
+
+**Change after these measurements:** watchers that share `b_addr` share one read of `b` per pass
+again, and `b` is read again only when at least 16 ms have passed since that read (SysTick time,
+`REMEX_WATCH_REREAD_MS`), that is, only when a frame may have been missed. `REMEX.md` 8.4 now says
+that an event's set may be read up to 16 ms after its `b`. Built as `1.11.2-rx4`; not yet measured.
+The emulator (`snes9x-remex` `fxpak-remex`) and `remexsim` still re-read after every event.
+
 ## 9. Open questions
 
 1. Uploads during MSU-1 playback: `BUSY` (spec default) or throttled SD access?

@@ -48,6 +48,10 @@
 /* the session ends if the host stops sending a started request, or stops
    reading, for this long */
 #define REMEX_STALL_TICKS      (MS_TO_TICKS(1000))
+/* watchers sharing a b_addr share one read of b per pass; b is read again
+   only once this long has passed since, so that a frame may have been
+   missed (one frame is 16.6 ms at 60 Hz, 20 ms at 50 Hz) */
+#define REMEX_WATCH_REREAD_MS  (16)
 
 #define REMEX_OP_EXIT          (0x00)
 #define REMEX_OP_HELLO         (0x01)
@@ -693,36 +697,55 @@ static uint32_t remex_watch_passed(const struct remex_watcher *w, uint8_t last, 
   return (d - 1 - t0) / period + 1;
 }
 
+/* A free-running clock in SysTick counts (wraps): the 10 ms tick count plus
+   the position within the current tick. */
+static uint32_t remex_clock(void) {
+  tick_t t;
+  uint32_t v;
+  do {
+    t = getticks();
+    v = SysTick->VAL;
+  } while (t != getticks());
+  return (uint32_t)t * (SysTick->LOAD + 1) + (SysTick->LOAD - v);
+}
+
 /* One evaluation pass over all watchers, in ascending wid order. Watchers
-   with the same b_addr share one read of b until an event is sent; after
-   that b is read again, so that each event's b is current when its set is
-   read, however long earlier events took. */
+   with the same b_addr share one read of b. It is read again only when
+   REMEX_WATCH_REREAD_MS have passed since the read (after long events
+   earlier in the pass), when b may have moved by more than one frame. */
 static void remex_watch_pass(void) {
   uint32_t cache_addr[REMEX_MAX_WATCHERS];
+  uint32_t cache_time[REMEX_MAX_WATCHERS];
   uint8_t  cache_val[REMEX_MAX_WATCHERS];
   uint8_t  cached = 0;
   uint8_t  i, j;
 
   if (!remex_watcher_count) return;
+  // SysTick->LOAD + 1 counts make one 10 ms tick
+  uint32_t reread = (SysTick->LOAD + 1) / 10 * REMEX_WATCH_REREAD_MS;
 
   for (i = 0; i < REMEX_MAX_WATCHERS && !remex_abort; i++) {
     struct remex_watcher *w = &remex_watchers[i];
     if (!w->used) continue;
 
-    uint8_t b;
     for (j = 0; j < cached && cache_addr[j] != w->b_addr; j++);
-    if (j < cached) {
-      b = cache_val[j];
+    if (j == cached) {
+      cache_addr[cached++] = w->b_addr;
+      cache_time[j] = remex_clock();
+      cache_val[j] = sram_readbyte(w->b_addr);
     } else {
-      b = sram_readbyte(w->b_addr);
-      cache_addr[cached] = w->b_addr;
-      cache_val[cached++] = b;
+      uint32_t now = remex_clock();
+      if (now - cache_time[j] >= reread) {
+        cache_time[j] = now;
+        cache_val[j] = sram_readbyte(w->b_addr);
+      }
     }
+    uint8_t b = cache_val[j];
 
     if (b == w->last) continue;
     remex_skip_add(w, remex_watch_passed(w, w->last, b));
     w->last = b;
-    if ((b & w->mask) == w->n && remex_watch_fire(i, b)) cached = 0;
+    if ((b & w->mask) == w->n) remex_watch_fire(i, b);
   }
 }
 

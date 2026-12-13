@@ -394,9 +394,11 @@ loop. The menu loop sleeps 20 ms per pass, so watchers are much coarser there.
 
 For each watcher, in ascending `wid` order:
 
-1. Read `b`. Watchers with the same `b_addr` share one read until an event is sent; after each event
-   the device reads `b` again. So each event's `b` is current when its set is read, however long the
-   events before it in the pass took.
+1. Read `b`. Watchers with the same `b_addr` share one read of `b` in a pass. The device reads `b`
+   again only if at least 16 ms (about one frame) have passed since that read, which happens when
+   events earlier in the pass took that long; only then could `b` have moved by more than one frame.
+   So an event's set may be read up to 16 ms after its `b` was, possibly in the next frame: hosts
+   that need a set and `b` from the same frame should put `b` in the set.
 2. If `b` equals the value stored for the watcher, nothing happens.
 3. Otherwise:
    - Taking `b` as a counter that goes up by 1 per frame, count the values strictly between the
