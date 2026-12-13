@@ -368,6 +368,34 @@ Expected gains, not yet measured: rate-limiting `sram_reliable()` in the game lo
 straight into the ring and sending packets from the ring removes about 36 cyc/B (about 18%), for an
 estimated 8–9 KiB per frame together.
 
+### 8.4 After the send-path fixes, 2026-12-12
+
+Commit `9346d85` (on `remex`): region reads go from the FPGA straight into the CDC transmit ring
+(`CDC_TxReserve`/`CDC_TxCommit`), `cdc_tx_try` sends packets from the ring unless one wraps, and the
+game loop runs `sram_reliable()` every 100 ms. Measured on the same FXPAK Pro with the profiling
+build rebased onto it (`remex-prof` `95417b1`, version `1.11.2-rx-prof2`), ALTTP running.
+
+| Measurement | Before (8.1–8.3) | After |
+|---|---|---|
+| Idle game loop pass | 3164 µs | 52 µs |
+| 16-byte Remex read, round trip | 3.1 ms | 0.24–0.28 ms |
+| 1000 pipelined 1-byte reads | 433 ms | 45 ms |
+| Remex cycles per byte, large set reads | ≈203 | ≈180 (legacy GET ≈178) |
+| `k = 0` watcher, every frame delivered | 6656 B | **8192 B** (8448 B: 97.5%) |
+| `$20` set / pipelined inline read within one frame | 6656 B | 7680 B |
+| Remex `$20` 65280 B reads | 483 KiB/s | 493 KiB/s |
+| Legacy GET `NORESP` + `64BDATA` within one frame | 7168 B | 7680 B |
+| Legacy GET with response header within one frame | 5120 B | 5120 B |
+| Legacy VGET within one frame | 4080 B (2 VGETs) | 6120 B (3 VGETs) |
+| Legacy VGET 16 B, round trip | 3.15 ms | 0.34 ms |
+
+- What is left per byte is the FPGA read (about 160 cycles) plus `USB_WriteEP` (7); the
+  ring-to-packet copy now happens only for packets that wrap.
+- `remextest.py --exe --fs` (97 checks) passes with ALTTP running, the first `--fs` run during a
+  game; `--watch F5001A 0 0` and `2 0` pass.
+- The remaining limit is the FPGA read loop (`FPGA_WAIT_RDY` per byte, about 1.65 µs/B), shared by
+  both protocols.
+
 ## 9. Open questions
 
 1. Uploads during MSU-1 playback: `BUSY` (spec default) or throttled SD access?
