@@ -1,0 +1,269 @@
+{
+ "comment": "Remex filesystem path rules (sd2snes src/REMEX.md, section 10.3). Each vector gives the path as UTF-8 text in 'path', or as raw bytes in 'hex' (for invalid UTF-8). 'valid' is whether a device accepts it as a path, with max_path 255 unless 'max_path' is given. 'root' marks the path '/', which only $62, $6E and parents accept. The same vectors are in snes-devices drivers/fxpakpro/remexpath/testdata/paths.json; keep the two in step.",
+ "vectors": [
+  {
+   "path": "/",
+   "valid": true,
+   "root": true
+  },
+  {
+   "path": "/a",
+   "valid": true
+  },
+  {
+   "path": "/roms/Zelda.sfc",
+   "valid": true
+  },
+  {
+   "path": "/sd2snes/m3nu.bin",
+   "valid": true
+  },
+  {
+   "path": "/a b/c d.txt",
+   "valid": true
+  },
+  {
+   "path": "/.hidden",
+   "valid": true
+  },
+  {
+   "path": "/a.b.c",
+   "valid": true
+  },
+  {
+   "path": "/Pokémon",
+   "valid": true
+  },
+  {
+   "path": "/€ ‚ƒ„…†‡ˆ‰Š‹ŒŽ‘’“”•–—˜™š›œžŸ",
+   "valid": true
+  },
+  {
+   "path": "/ ÿÀß",
+   "valid": true
+  },
+  {
+   "path": "/~!@#$%^&()_+-=[]{};',`",
+   "valid": true
+  },
+  {
+   "path": "",
+   "valid": false,
+   "why": "empty"
+  },
+  {
+   "path": "a",
+   "valid": false,
+   "why": "not absolute"
+  },
+  {
+   "path": "a/b",
+   "valid": false,
+   "why": "not absolute"
+  },
+  {
+   "path": "//",
+   "valid": false,
+   "why": "empty component"
+  },
+  {
+   "path": "/a//b",
+   "valid": false,
+   "why": "empty component"
+  },
+  {
+   "path": "/a/",
+   "valid": false,
+   "why": "trailing /"
+  },
+  {
+   "path": "/.",
+   "valid": false,
+   "why": "."
+  },
+  {
+   "path": "/..",
+   "valid": false,
+   "why": ".."
+  },
+  {
+   "path": "/a/../b",
+   "valid": false,
+   "why": ".."
+  },
+  {
+   "path": "/a/./b",
+   "valid": false,
+   "why": "."
+  },
+  {
+   "path": "/a.",
+   "valid": false,
+   "why": "ends with a dot"
+  },
+  {
+   "path": "/a ",
+   "valid": false,
+   "why": "ends with a space"
+  },
+  {
+   "path": "/a. /b",
+   "valid": false,
+   "why": "component ends with a space"
+  },
+  {
+   "path": "/a\\b",
+   "valid": false,
+   "why": "backslash"
+  },
+  {
+   "path": "/C:",
+   "valid": false,
+   "why": "colon"
+  },
+  {
+   "path": "/file.txt:stream",
+   "valid": false,
+   "why": "colon"
+  },
+  {
+   "path": "/a\"b",
+   "valid": false,
+   "why": "quote"
+  },
+  {
+   "path": "/a*b",
+   "valid": false,
+   "why": "asterisk"
+  },
+  {
+   "path": "/a<b",
+   "valid": false,
+   "why": "less than"
+  },
+  {
+   "path": "/a>b",
+   "valid": false,
+   "why": "greater than"
+  },
+  {
+   "path": "/a?b",
+   "valid": false,
+   "why": "question mark"
+  },
+  {
+   "path": "/a|b",
+   "valid": false,
+   "why": "vertical bar"
+  },
+  {
+   "path": "/a\u0000b",
+   "valid": false,
+   "why": "NUL"
+  },
+  {
+   "path": "/a\u001fb",
+   "valid": false,
+   "why": "control character"
+  },
+  {
+   "path": "/ab",
+   "valid": false,
+   "why": "DEL"
+  },
+  {
+   "path": "/ab",
+   "valid": false,
+   "why": "C1 control, not in CP1252"
+  },
+  {
+   "path": "/ab",
+   "valid": false,
+   "why": "C1 control, not in CP1252"
+  },
+  {
+   "path": "/aĀb",
+   "valid": false,
+   "why": "not in CP1252"
+  },
+  {
+   "path": "/日本",
+   "valid": false,
+   "why": "not in CP1252"
+  },
+  {
+   "path": "/😀",
+   "valid": false,
+   "why": "not in CP1252"
+  },
+  {
+   "path": "/a�",
+   "valid": false,
+   "why": "U+FFFD is not in CP1252"
+  },
+  {
+   "hex": "2f61ff",
+   "valid": false,
+   "why": "invalid UTF-8 byte"
+  },
+  {
+   "hex": "2fc3",
+   "valid": false,
+   "why": "truncated sequence"
+  },
+  {
+   "hex": "2fc0af",
+   "valid": false,
+   "why": "overlong /"
+  },
+  {
+   "hex": "2fe080af",
+   "valid": false,
+   "why": "overlong /"
+  },
+  {
+   "hex": "2fc1a1",
+   "valid": false,
+   "why": "overlong a"
+  },
+  {
+   "hex": "2feda080",
+   "valid": false,
+   "why": "surrogate"
+  },
+  {
+   "hex": "2f80",
+   "valid": false,
+   "why": "lone continuation byte"
+  },
+  {
+   "path": "/aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+   "valid": true,
+   "max_path": 300,
+   "why": "component of 255 characters"
+  },
+  {
+   "path": "/aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+   "valid": false,
+   "max_path": 300,
+   "why": "component of 256 characters"
+  },
+  {
+   "path": "/éééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééé",
+   "valid": true,
+   "why": "path of 255 characters: 255 CP1252 bytes, 509 UTF-8 bytes"
+  },
+  {
+   "path": "/abc/defg",
+   "valid": true,
+   "max_path": 9,
+   "why": "exactly max_path"
+  },
+  {
+   "path": "/abc/defgh",
+   "valid": false,
+   "max_path": 9,
+   "why": "one past max_path"
+  }
+ ]
+}

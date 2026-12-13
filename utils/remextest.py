@@ -14,14 +14,22 @@ PORT may also be tcp:HOST:PORT to test an emulated device such as snes9x-emunwa'
                                           frames at $2DF0, check it runs once per frame, and remove
                                           it. A game must be running, past the hook hold-off (10 s
                                           after reset by default).
+  remextest.py PORT --fs                  also test the filesystem opcodes $60-$6F, in the folder
+                                          /remextest on the card, which it creates and removes. Do
+                                          not run it while MSU-1 is playing.
+  remextest.py PORT --fs --fs-root DIR    for an emulated device whose SD card is the local folder
+                                          DIR (SNES9X_FXPAK_SD_ROOT): also check that symbolic links
+                                          cannot reach outside it.
 """
 import argparse
+import json
 import os
 import select
 import socket
 import struct
 import sys
 import time
+import zlib
 
 
 class TcpPort:
@@ -110,16 +118,19 @@ class Session:
         block[7] = 1
         block[8:12] = nonce
         self.s.write(block)
-        # discard until the hello frame with our nonce
-        want = bytes([0x01, 0xFF, 0x00, 16, 0]) + nonce
+        # discard until the hello frame with our nonce: op $01, seq $FF, status 0, len >= 16
         end = time.monotonic() + 1.0
-        while want not in self.buf:
+        while True:
+            i = self.buf.find(nonce)
+            if i >= 5 and self.buf[i - 5:i - 2] == b"\x01\xFF\x00" and self.buf[i - 2] >= 16:
+                break
             if time.monotonic() > end:
                 if b"USBA" in self.buf:
                     raise RuntimeError("firmware answered in legacy framing: no Remex support")
                 raise TimeoutError("no hello")
             self.buf += self.s.read(max(1, self.s.in_waiting))
-        self.buf = self.buf[self.buf.index(want):]
+        self.buf = self.buf[i - 5:]
+        self.seq = 0
         op, seq, status, payload = self.frame()
         return payload
 
@@ -144,6 +155,16 @@ class Session:
             return status, data
 
 
+def recv(s, op, seq):
+    """The response to a pipelined request: (status, payload)."""
+    while True:
+        rop, rseq, st, data = s.frame()
+        if rop & 0x80:
+            continue
+        assert (rop, rseq) == (op & 0x7F, seq), f"response op={rop:02x} seq={rseq}, want {op:02x} {seq}"
+        return st, data
+
+
 def region(addr, size):
     return struct.pack("<I", addr | ((size & 0xFF) << 24))
 
@@ -163,13 +184,17 @@ def main():
     ap.add_argument("--watch", nargs=3, metavar=("ADDR", "K", "N"))
     ap.add_argument("--seconds", type=float, default=5)
     ap.add_argument("--exe", action="store_true")
+    ap.add_argument("--fs", action="store_true")
+    ap.add_argument("--fs-root")
     args = ap.parse_args()
 
     s = Session(args.port)
     hello = s.enter()
     ver, max_sets, max_watchers, state = hello[4], hello[5], hello[6], hello[7]
     pool, fwver = struct.unpack_from("<HI", hello, 8)
-    print(f"v{ver} sets={max_sets} watchers={max_watchers} pool={pool} state={state:02x} fw={fwver:08x}")
+    features = struct.unpack_from("<I", hello, 16)[0] if len(hello) >= 20 else 0
+    print(f"v{ver} sets={max_sets} watchers={max_watchers} pool={pool} state={state:02x} fw={fwver:08x} "
+          f"features={features:08x}")
 
     st, data = s.call(0x01, b"\x01\x02\x03\x04")
     check("hello in session", st == 0 and data[:4] == b"\x01\x02\x03\x04")
@@ -286,9 +311,363 @@ def main():
         check(f"{count} watcher events", count > 0)
         st, _ = s.call(0x42)
 
+    if args.fs:
+        if features & 1:
+            fs_tests(s, args)
+            hello = s.enter()
+        else:
+            check("hello features bit 0 (filesystem)", False)
+
     st, _ = s.call(0x00)
     check("exit", st == 0)
     sys.exit(1 if check.failed else 0)
+
+
+# --- filesystem ($60-$6F, section 10) ---
+
+OK, BAD_LENGTH, BAD_ARGUMENT, ID_RANGE, ID_IN_USE, ID_NOT_FOUND, NO_RESOURCES = 0, 3, 4, 6, 7, 8, 10
+IO_ERROR, BAD_PATH, DISK_FULL = 0x0D, 0x0E, 0x0F
+FR_NO_FILE, FR_NO_PATH, FR_DENIED, FR_EXIST, FR_LOCKED = 4, 5, 7, 8, 16
+TOP = "/remextest"
+
+
+def pth(p):
+    b = p.encode() if isinstance(p, str) else p
+    return struct.pack("<H", len(b)) + b
+
+
+def io_error(st, data, fr):
+    return st == IO_ERROR and data[:1] == bytes([fr])
+
+
+def entries(data):
+    """Entry records of a $6F response."""
+    count, data, out = data[0], data[1:], []
+    for _ in range(count):
+        size, fdate, ftime, attr, flags, n = struct.unpack_from("<IHHBBH", data)
+        out.append((data[12:12 + n].decode(), size, attr, flags, fdate, ftime))
+        data = data[12 + n:]
+    return out
+
+
+def listdir(s, path, did=0):
+    st, _ = s.call(0x6E, bytes([did]) + pth(path))
+    if st != OK:
+        return None
+    out = []
+    while True:
+        st, data = s.call(0x6F, bytes([did]) + struct.pack("<H", 4096))
+        assert st == OK
+        if data[0] == 0:
+            break
+        out += entries(data)
+    s.call(0x69, bytes([did]))
+    return out
+
+
+def rmtree(s, path):
+    st, data = s.call(0x62, pth(path))
+    if st != OK:
+        return
+    if data[8] & 0x10:
+        for name, *_ in listdir(s, path) or []:
+            rmtree(s, path + "/" + name)
+    s.call(0x66, bytes([2]) + struct.pack("<HHBB", 0, 0, 0, 0x01) + pth(path))  # not read-only
+    s.call(0x64, pth(path))
+
+
+def write_file(s, fid, path, data, max_io, mode=0x0A):
+    """Open, pipelined writes of max_io bytes, close: the statuses."""
+    seqs = [(0x68, s.send(0x68, bytes([fid, mode]) + pth(path)))]
+    for off in range(0, len(data), max_io):
+        seqs.append((0x6B, s.send(0x6B, bytes([fid, 0]) + struct.pack("<I", off) + data[off:off + max_io])))
+    seqs.append((0x69, s.send(0x69, bytes([fid]))))
+    return [recv(s, op, q)[0] for op, q in seqs]
+
+
+def read_file(s, fid, path, size, max_io):
+    """Open, pipelined reads, close: the data, or None."""
+    seqs = [s.send(0x68, bytes([fid, 1]) + pth(path))]
+    for off in range(0, size, max_io):
+        seqs.append(s.send(0x6A, bytes([fid]) + struct.pack("<IH", off, min(max_io, size - off))))
+    cl = s.send(0x69, bytes([fid]))
+    st, _ = recv(s, 0x68, seqs[0])
+    out = b""
+    for q in seqs[1:]:
+        rst, d = recv(s, 0x6A, q)
+        out += d
+    recv(s, 0x69, cl)
+    return out if st == OK else None
+
+
+def fs_tests(s, args):
+    st, info = s.call(0x60)
+    check("$60 filesystem info", st == OK and len(info) >= 12)
+    max_handles, max_files, max_dirs, fstate = info[0], info[1], info[2], info[3]
+    max_path, max_io, max_crc = struct.unpack_from("<HHI", info, 4)
+    print(f"  handles={max_handles} files={max_files} dirs={max_dirs} state={fstate:02x} "
+          f"max_path={max_path} max_io={max_io} max_crc={max_crc}")
+    if not fstate & 1:
+        check("card mounted", False)
+        return
+    if fstate & 2:
+        check("MSU-1 is not streaming", False)
+        return
+    st, _ = s.call(0x60, b"\x00")
+    check("$60 with a payload -> BAD_LENGTH", st == BAD_LENGTH)
+
+    t0 = time.monotonic()
+    st, free = s.call(0x61)
+    if st == OK:
+        cb, total, freec = struct.unpack("<III", free)
+        print(f"  free space: {freec * cb / 2**20:.0f} of {total * cb / 2**20:.0f} MiB in {cb}-byte clusters "
+              f"({(time.monotonic() - t0) * 1000:.0f} ms)")
+    check("$61 free space", st == OK and len(free) == 12)
+
+    # path rules, through $62
+    vec = json.load(open(os.path.join(os.path.dirname(os.path.abspath(__file__)), "remex_paths.json"),
+                     encoding="utf-8"))["vectors"]
+    bad = []
+    for v in vec:
+        if v.get("max_path", 255) != max_path:
+            continue
+        p = bytes.fromhex(v["hex"]) if "hex" in v else v["path"].encode()
+        st, _ = s.call(0x62, pth(p))
+        if (st != BAD_PATH) != v["valid"]:
+            bad.append((p, st))
+    check(f"path rules: {len(vec)} vectors" + (f"; wrong: {bad[:3]}" if bad else ""), not bad)
+    st, _ = s.call(0x63, b"\x00" + pth("/"))
+    check("make folder / -> BAD_PATH", st == BAD_PATH)
+    st, _ = s.call(0x62, pth("/x") + b"\x00")
+    check("stat with a byte too many -> BAD_LENGTH", st == BAD_LENGTH)
+    st, _ = s.call(0x62, struct.pack("<H", 10) + b"/x")
+    check("path_len past the payload -> BAD_LENGTH", st == BAD_LENGTH)
+
+    s.call(0x67)
+    rmtree(s, TOP)
+    st, _ = s.call(0x63, b"\x00" + pth(TOP + "/a/b"))
+    check("make folder without parents -> FR_NO_PATH", st == IO_ERROR)
+    st, _ = s.call(0x63, b"\x02" + pth(TOP + "/a/b"))
+    check("make folders with parents", st == OK)
+    st, d = s.call(0x63, b"\x00" + pth(TOP + "/A"))
+    check("make an existing folder -> FR_EXIST", io_error(st, d, FR_EXIST))
+    st, _ = s.call(0x63, b"\x01" + pth(TOP + "/A"))
+    check("make an existing folder with bit 0", st == OK)
+    st, _ = s.call(0x63, b"\x04" + pth(TOP + "/c"))
+    check("make folder flags bit 2 -> BAD_ARGUMENT", st == BAD_ARGUMENT)
+    st, d = s.call(0x62, pth(TOP))
+    check("stat a folder", st == OK and d[8] & 0x10 and d[12:].decode() == TOP[1:])
+    st, d = s.call(0x62, pth("/"))
+    check("stat /", st == OK and d[8] == 0x10 and d[10:12] == b"\x00\x00")
+
+    # files: pipelined write and read, CRC
+    data = os.urandom(5 * max_io + 123)
+    big = TOP + "/Big File.bin"
+    sts = write_file(s, 0, big, data, max_io)
+    check(f"pipelined write of {len(data)} bytes", all(x == OK for x in sts))
+    t0 = time.monotonic()
+    back = read_file(s, 1, big.upper(), len(data), max_io)
+    dt = time.monotonic() - t0
+    check(f"pipelined read back, case-insensitive ({len(data) / dt / 1024:.0f} KiB/s)", back == data)
+    st, d = s.call(0x62, pth(big.lower()))
+    check("stat keeps the stored case", st == OK and struct.unpack_from("<I", d)[0] == len(data)
+          and d[12:].decode() == "Big File.bin")
+
+    s.call(0x68, bytes([0, 1]) + pth(big))
+    crc, pieces = 0, 0
+    for off in range(0, len(data), max_crc):
+        n = min(max_crc, len(data) - off)
+        st, d = s.call(0x6D, bytes([0]) + struct.pack("<III", off, n, crc))
+        crc = struct.unpack("<I", d)[0] if st == OK else -1
+        pieces += 1
+    check(f"CRC-32 in {pieces} pieces matches zlib", crc == zlib.crc32(data))
+    st, d = s.call(0x6D, bytes([0]) + struct.pack("<III", 100, 1000, 0))
+    check("CRC-32 of a range", st == OK and struct.unpack("<I", d)[0] == zlib.crc32(data[100:1100]))
+    st, d = s.call(0x6D, bytes([0]) + struct.pack("<III", 7, 0, 0x12345678))
+    check("CRC-32 of 0 bytes is crc_in", st == OK and d == struct.pack("<I", 0x12345678))
+    st, _ = s.call(0x6D, bytes([0]) + struct.pack("<III", len(data) - 1, 2, 0))
+    check("CRC-32 past the end -> BAD_ARGUMENT", st == BAD_ARGUMENT)
+    st, _ = s.call(0x6D, bytes([0]) + struct.pack("<III", 0, max_crc + 1, 0))
+    check("CRC-32 over max_crc -> BAD_ARGUMENT", st == BAD_ARGUMENT)
+    st, d = s.call(0x6A, bytes([0]) + struct.pack("<IH", len(data) - 3, 100))
+    check("read at the end is short", st == OK and d == data[-3:])
+    st, d = s.call(0x6A, bytes([0]) + struct.pack("<IH", len(data) + 5, 100))
+    check("read past the end is empty", st == OK and d == b"")
+    st, _ = s.call(0x6A, bytes([0]) + struct.pack("<IH", 0, 0))
+    check("read of 0 bytes -> BAD_ARGUMENT", st == BAD_ARGUMENT)
+    st, _ = s.call(0x6A, bytes([0]) + struct.pack("<IH", 0, max_io + 1))
+    check("read over max_io -> BAD_ARGUMENT", st == BAD_ARGUMENT)
+    st, _ = s.call(0x6B, bytes([0, 0]) + struct.pack("<I", 0) + b"x")
+    check("write on a read handle -> BAD_ARGUMENT", st == BAD_ARGUMENT)
+    st, d = s.call(0x64, pth(big))
+    check("remove an open file -> FR_LOCKED", io_error(st, d, FR_LOCKED))
+    st, d = s.call(0x65, b"\x00" + pth(big) + pth(TOP + "/x"))
+    check("rename an open file -> FR_LOCKED", io_error(st, d, FR_LOCKED))
+    st, d = s.call(0x68, bytes([1, 2]) + pth(big))
+    check("open for writing while reading -> FR_LOCKED", io_error(st, d, FR_LOCKED))
+    st, _ = s.call(0x68, bytes([1, 1]) + pth(big))
+    check("a second reader", st == OK)
+    s.call(0x69, b"\x01")
+
+    # handle IDs and limits
+    st, _ = s.call(0x68, bytes([0, 1]) + pth(big))
+    check("open on an ID in use -> ID_IN_USE", st == ID_IN_USE)
+    st, _ = s.call(0x68, bytes([max_handles, 1]) + pth(big))
+    check("open on ID max_handles -> ID_RANGE", st == ID_RANGE)
+    for i in range(1, max_files):
+        s.call(0x68, bytes([i, 1]) + pth(big))
+    st, _ = s.call(0x68, bytes([max_files, 1]) + pth(big))
+    check(f"open file {max_files + 1} -> NO_RESOURCES", st == NO_RESOURCES)
+    st, _ = s.call(0x67)
+    check("$67 close all", st == OK)
+    st, _ = s.call(0x69, b"\x00")
+    check("close a closed ID -> ID_NOT_FOUND", st == ID_NOT_FOUND)
+    st, _ = s.call(0x69, bytes([max_handles]))
+    check("close ID max_handles -> ID_RANGE", st == ID_RANGE)
+    st, _ = s.call(0x68, bytes([0, 0]) + pth(big))
+    check("open mode 0 -> BAD_ARGUMENT", st == BAD_ARGUMENT)
+    st, _ = s.call(0x68, bytes([0, 0x05]) + pth(big))
+    check("open read-only create -> BAD_ARGUMENT", st == BAD_ARGUMENT)
+    st, d = s.call(0x68, bytes([0, 0x06]) + pth(big))
+    check("open create-new of an existing file -> FR_EXIST", io_error(st, d, FR_EXIST))
+    st, d = s.call(0x68, bytes([0, 1]) + pth(TOP + "/missing"))
+    check("open a missing file -> FR_NO_FILE", io_error(st, d, FR_NO_FILE))
+    st, d = s.call(0x68, bytes([0, 1]) + pth(TOP + "/missing/x"))
+    check("open in a missing folder -> FR_NO_PATH", io_error(st, d, FR_NO_PATH))
+    st, d = s.call(0x68, bytes([0, 1]) + pth(TOP + "/a"))
+    check("open a folder as a file -> FR_DENIED", io_error(st, d, FR_DENIED))
+
+    # a failed open makes the pipelined requests on its ID fail with ID_NOT_FOUND
+    q1 = s.send(0x68, bytes([3, 1]) + pth(TOP + "/missing"))
+    q2 = s.send(0x6A, bytes([3]) + struct.pack("<IH", 0, 16))
+    q3 = s.send(0x69, bytes([3]))
+    r = [recv(s, 0x68, q1)[0], recv(s, 0x6A, q2)[0], recv(s, 0x69, q3)[0]]
+    check("pipelined open/read/close after a failed open", r == [IO_ERROR, ID_NOT_FOUND, ID_NOT_FOUND])
+
+    # writes, truncation
+    small = TOP + "/small.txt"
+    check("create a small file", write_file(s, 0, small, b"hello", max_io, mode=0x06) == [OK, OK, OK])
+    s.call(0x68, bytes([0, 0x03]) + pth(small))
+    st, _ = s.call(0x6B, bytes([0, 0]) + struct.pack("<I", 6) + b"x")
+    check("write past the end -> BAD_ARGUMENT", st == BAD_ARGUMENT)
+    st, _ = s.call(0x6B, bytes([0, 2]) + struct.pack("<I", 0) + b"x")
+    check("write flags bit 1 -> BAD_ARGUMENT", st == BAD_ARGUMENT)
+    st, _ = s.call(0x6B, bytes([0, 0]) + struct.pack("<I", 0))
+    check("write of 0 bytes -> BAD_LENGTH", st == BAD_LENGTH)
+    st, _ = s.call(0x6B, bytes([0, 0]) + struct.pack("<I", 0) + bytes(max_io + 1))
+    check("write over max_io -> BAD_LENGTH", st == BAD_LENGTH)
+    st, _ = s.call(0x6B, bytes([0, 1]) + struct.pack("<I", 5) + b" world")
+    check("append with flush", st == OK)
+    st, _ = s.call(0x6C, bytes([0]) + struct.pack("<I", 12))
+    check("truncate to more -> BAD_ARGUMENT", st == BAD_ARGUMENT)
+    st, _ = s.call(0x6C, bytes([0]) + struct.pack("<I", 8))
+    check("truncate", st == OK)
+    s.call(0x69, b"\x00")
+    check("small file holds 'hello wo'", read_file(s, 0, small, 100, max_io) == b"hello wo")
+
+    # folders
+    st, _ = s.call(0x6F, bytes([0]) + struct.pack("<H", 4096))
+    check("read folder on a closed ID -> ID_NOT_FOUND", st == ID_NOT_FOUND)
+    st, _ = s.call(0x6E, bytes([0]) + pth(TOP))
+    check("open folder", st == OK)
+    st, _ = s.call(0x6F, bytes([0]) + struct.pack("<H", 777))
+    check("read folder max_bytes 777 -> BAD_ARGUMENT", st == BAD_ARGUMENT)
+    st, _ = s.call(0x6A, bytes([0]) + struct.pack("<IH", 0, 16))
+    check("read file on a folder handle -> BAD_ARGUMENT", st == BAD_ARGUMENT)
+    s.call(0x69, b"\x00")
+    names = sorted(e[0] for e in listdir(s, TOP))
+    check(f"listing {names}", names == ["Big File.bin", "a", "small.txt"])
+    st, d = s.call(0x6E, bytes([0]) + pth(small))
+    check("open a file as a folder -> FR_NO_PATH", io_error(st, d, FR_NO_PATH))
+    for i in range(max_dirs):
+        s.call(0x6E, bytes([i]) + pth(TOP))
+    st, _ = s.call(0x6E, bytes([max_dirs]) + pth(TOP))
+    check(f"open folder {max_dirs + 1} -> NO_RESOURCES", st == NO_RESOURCES)
+    s.call(0x67)
+    many = [f"n{i:03d}-{'x' * 40}" for i in range(60)]
+    for n in many:
+        s.call(0x63, b"\x00" + pth(TOP + "/a/b/" + n))
+    got = listdir(s, TOP + "/a/b")
+    check("a listing of 60 entries in several batches", sorted(e[0] for e in got) == many)
+
+    # rename and move
+    st, _ = s.call(0x65, b"\x00" + pth(small) + pth(TOP + "/a/moved.txt"))
+    check("move to another folder", st == OK)
+    st, _ = s.call(0x65, b"\x00" + pth(TOP + "/a/moved.txt") + pth(TOP + "/a/MOVED.txt"))
+    st2, d = s.call(0x62, pth(TOP + "/a/moved.txt"))
+    check("case-only rename", st == OK and st2 == OK and d[12:].decode() == "MOVED.txt")
+    st, d = s.call(0x65, b"\x00" + pth(TOP + "/a/MOVED.txt") + pth(big))
+    check("rename over a file -> FR_EXIST", io_error(st, d, FR_EXIST))
+    st, d = s.call(0x65, b"\x01" + pth(TOP + "/a/MOVED.txt") + pth(TOP + "/a/b"))
+    check("replace a folder -> FR_EXIST", io_error(st, d, FR_EXIST))
+    st, _ = s.call(0x65, b"\x00" + pth(TOP + "/a") + pth(TOP + "/a/b/c"))
+    check("move a folder into itself -> BAD_PATH", st == BAD_PATH)
+    st, _ = s.call(0x65, b"\x00" + pth("/") + pth("/x"))
+    check("rename / -> BAD_PATH", st == BAD_PATH)
+    st, _ = s.call(0x65, b"\x02" + pth(big) + pth("/x"))
+    check("rename flags bit 1 -> BAD_ARGUMENT", st == BAD_ARGUMENT)
+    st, _ = s.call(0x65, b"\x01" + pth(TOP + "/a/MOVED.txt") + pth(big))
+    st2, d = s.call(0x62, pth(big))
+    check("replace a file", st == OK and st2 == OK and struct.unpack_from("<I", d)[0] == 8)
+
+    # set file info
+    fdate, ftime = (2021 - 1980) << 9 | 3 << 5 | 4, 5 << 11 | 6 << 5 | 7
+    st, _ = s.call(0x66, bytes([3]) + struct.pack("<HHBB", fdate, ftime, 0x01, 0x01) + pth(big))
+    st2, d = s.call(0x62, pth(big))
+    check("set time and read-only", st == OK and st2 == OK and struct.unpack_from("<HHB", d, 4) ==
+          (fdate, ftime, d[8]) and d[8] & 0x01)
+    st, d = s.call(0x68, bytes([0, 2]) + pth(big))
+    check("open a read-only file for writing -> FR_DENIED", io_error(st, d, FR_DENIED))
+    st, d = s.call(0x64, pth(big))
+    check("remove a read-only file -> FR_DENIED", io_error(st, d, FR_DENIED))
+    st, _ = s.call(0x66, bytes([2]) + struct.pack("<HHBB", 0, 0, 0x00, 0x10) + pth(big))
+    check("set the folder attribute -> BAD_ARGUMENT", st == BAD_ARGUMENT)
+    s.call(0x66, bytes([2]) + struct.pack("<HHBB", 0, 0, 0, 0x01) + pth(big))
+    st, d = s.call(0x64, pth(TOP + "/a"))
+    check("remove a non-empty folder -> FR_DENIED", io_error(st, d, FR_DENIED))
+
+    # a session reset closes handles, keeping what was written
+    s.call(0x68, bytes([0, 0x0A]) + pth(TOP + "/reset.bin"))
+    s.call(0x6B, bytes([0, 0]) + struct.pack("<I", 0) + b"kept")
+    s.enter()
+    st, _ = s.call(0x69, b"\x00")
+    check("handles are closed by a reset", st == ID_NOT_FOUND)
+    check("written data survives the reset", read_file(s, 0, TOP + "/reset.bin", 100, max_io) == b"kept")
+
+    if args.fs_root:
+        fs_root_tests(s, args.fs_root)
+
+    rmtree(s, TOP)
+    st, d = s.call(0x62, pth(TOP))
+    check("clean up", io_error(st, d, FR_NO_FILE))
+
+
+def fs_root_tests(s, root):
+    """An emulated device must not reach outside its folder (section 14.1)."""
+    import tempfile
+    host = os.path.join(root, TOP[1:])
+    check("the test folder is in --fs-root", os.path.isdir(host))
+    outside = tempfile.mkdtemp()
+    with open(os.path.join(outside, "secret.txt"), "w") as f:
+        f.write("secret")
+    os.symlink(os.path.join(outside, "secret.txt"), os.path.join(host, "link.txt"))
+    os.symlink(outside, os.path.join(host, "linkdir"))
+    st, d = s.call(0x62, pth(TOP + "/link.txt"))
+    check("a link to a file does not exist", io_error(st, d, FR_NO_FILE))
+    st, d = s.call(0x68, bytes([0, 1]) + pth(TOP + "/linkdir/secret.txt"))
+    check("a path through a linked folder -> FR_NO_PATH", io_error(st, d, FR_NO_PATH))
+    st, d = s.call(0x65, b"\x00" + pth(TOP + "/reset.bin") + pth(TOP + "/linkdir/stolen.bin"))
+    check("no move into a linked folder", io_error(st, d, FR_NO_PATH))
+    names = [e[0] for e in listdir(s, TOP)]
+    check("links are left out of listings", "link.txt" not in names and "linkdir" not in names)
+    for name in ("CON", "nul.txt", "com1"):
+        st, _ = s.call(0x62, pth(TOP + "/" + name))
+        check(f"Windows device name {name} -> BAD_PATH", st == BAD_PATH)
+    os.unlink(os.path.join(host, "link.txt"))
+    os.unlink(os.path.join(host, "linkdir"))
+    check("nothing outside was touched", os.listdir(outside) == ["secret.txt"])
+    os.unlink(os.path.join(outside, "secret.txt"))
+    os.rmdir(outside)
 
 
 if __name__ == "__main__":

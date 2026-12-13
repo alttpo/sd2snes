@@ -2,8 +2,9 @@
 
 Status, 2026-12-12: the protocol is specified in `REMEX.md` section 10 (filesystem opcodes
 `$60`–`$6F`) and section 14.1 (filesystem on an emulated device), commit `e7b7c07` on `jsd-fw`.
-Nothing is implemented yet, in any repo. This document is the plan for the implementation. Where
-it and `REMEX.md` disagree, `REMEX.md` wins: fix this document.
+Steps 2 and 3 of section 8 are done (snes-devices, emulator); SNI and the firmware are not started.
+This document is the plan for the implementation. Where it and `REMEX.md` disagree, `REMEX.md`
+wins: fix this document.
 
 ## 1. Why
 
@@ -218,8 +219,14 @@ End-to-end in `services/grpcimpl` against `remexsim` (like `remex_test.go`):
 ## 8. Order of work
 
 1. ~~Spec (`REMEX.md` section 10, 14.1)~~: done, `e7b7c07`.
-2. snes-devices: `remexsim`, `remexfs.go`, `DeviceFilesystem` on Remex.
-3. snes9x-emunwa: `sandbox_fs` and the opcodes; run `remextest.py` against it with a temporary root.
+2. ~~snes-devices: `remexsim`, `remexfs.go`, `DeviceFilesystem` on Remex~~: done, `4572cb3` and
+   `74b78b2` on `remex`. Path rules in `drivers/fxpakpro/remexpath`, with test vectors that
+   `utils/remex_paths.json` here copies. remexsim's card is in memory only; the folder-backed
+   option was left out, since the emulator now covers that.
+3. ~~snes9x-emunwa: `sandbox_fs` and the opcodes; run `remextest.py` against it with a temporary
+   root~~: done, `c3fe0e41` on `jsd-macos-gtk`. `remextest.py --fs --fs-root DIR` passes against
+   it (macOS); the win32 build is untested. SD timing variables are `SNES9X_FXPAK_SD_NS` (per
+   request) and `SNES9X_FXPAK_SD_BYTE_NS`.
 4. SNI: `DeviceRemexFilesystem` proto, service, capability, tests.
 5. Firmware: RAM measurement, `_FS_LOCK` audit, `remexfs.c`, `remextest.py`.
 6. Hardware: throughput, watcher gaps during uploads, MSU-1 `BUSY`, `_FS_LOCK` regressions, pulling
