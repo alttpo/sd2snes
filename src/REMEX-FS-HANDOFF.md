@@ -2,7 +2,7 @@
 
 Status, 2026-12-12: the protocol is specified in `REMEX.md` section 10 (filesystem opcodes
 `$60`–`$6F`) and section 14.1 (filesystem on an emulated device), commit `e7b7c07` on `jsd-fw`.
-Steps 2 and 3 of section 8 are done (snes-devices, emulator); SNI and the firmware are not started.
+Steps 2 to 4 of section 8 are done (snes-devices, emulator, SNI); the firmware is not started.
 This document is the plan for the implementation. Where it and `REMEX.md` disagree, `REMEX.md`
 wins: fix this document.
 
@@ -227,7 +227,10 @@ End-to-end in `services/grpcimpl` against `remexsim` (like `remex_test.go`):
    root~~: done, `c3fe0e41` on `jsd-macos-gtk`. `remextest.py --fs --fs-root DIR` passes against
    it (macOS); the win32 build is untested. SD timing variables are `SNES9X_FXPAK_SD_NS` (per
    request) and `SNES9X_FXPAK_SD_BYTE_NS`.
-4. SNI: `DeviceRemexFilesystem` proto, service, capability, tests.
+4. ~~SNI: `DeviceRemexFilesystem` proto, service, capability, tests~~: done, sni `7e073f4` and
+   snes-devices `c6048ef` on `remex`. `DeviceFilesystem` now returns device errors with their gRPC
+   codes. The legacy fake's `DeviceFilesystem` tests stay in snes-devices (`fxpakpro` package);
+   SNI's run against `remexsim` only.
 5. Firmware: RAM measurement, `_FS_LOCK` audit, `remexfs.c`, `remextest.py`.
 6. Hardware: throughput, watcher gaps during uploads, MSU-1 `BUSY`, `_FS_LOCK` regressions, pulling
    DTR mid-write and checking the card.
