@@ -1,0 +1,235 @@
+# Remex filesystem: implementation handoff
+
+Status, 2026-12-12: the protocol is specified in `REMEX.md` section 10 (filesystem opcodes
+`$60`–`$6F`) and section 14.1 (filesystem on an emulated device), commit `e7b7c07` on `jsd-fw`.
+Nothing is implemented yet, in any repo. This document is the plan for the implementation. Where
+it and `REMEX.md` disagree, `REMEX.md` wins: fix this document.
+
+## 1. Why
+
+The legacy USB protocol's file commands (`usbinterface.c`) are not enough:
+
+- **Using them ends the Remex session.** A legacy `GET`/`PUT`/`LS` sends `$00` first
+  (snes-devices `drivers/fxpakpro/remexdevice.go`). Region sets and watchers are dropped, and watch
+  streams have a gap until `resumeRemex` restores them.
+- **The emulator has no files at all.** The TCP device is Remex-only (`initRemexOnly`), so SNI's
+  `DeviceFilesystem` does not work against it.
+- **Whole files only.** `GET` reads the whole file; `PUT` always uses `FA_CREATE_ALWAYS`. No ranged
+  reads, resumed uploads, partial updates or truncation.
+- **Errors are one bit** (`server_info.error |= …`); the `FRESULT` is lost.
+- **`MV` only renames within the same folder** (`usbinterface.c`, `USBINT_SERVER_OPCODE_MV`).
+- **Missing:** stat, free space, setting timestamps, creating parent folders, checksums.
+- **No protection for open files:** `_FS_LOCK 0`, so the `.msu`/`.pcm` files `msu1.c` streams
+  from can be overwritten or deleted.
+- **Paths are raw bytes** read as CP1252, with no length rule; `.` and `..` appear in listings
+  (`_FS_RPATH 2`).
+
+In SNI, `DeviceFilesystem.PutFile`/`GetFile` carry the whole file in one message
+(`PutFileRequest.data`, `GetFileResponse.data`; `services/grpcimpl/filesystem.go` buffers it). A
+client blocks for the whole transfer with no progress, must hold the whole file in memory, cannot
+resume, and gRPC clients' default 4 MB receive limit breaks `GetFile` for large ROMs and MSU-1
+`.pcm` files (the SNI server itself allows 100 MB, `services/grpcimpl/grpc.go`).
+
+## 2. Decisions
+
+Decided by the user:
+
+- Filesystem access is new Remex opcodes; the legacy file commands are not extended.
+- An emulated device works only inside one dedicated local folder (ROMs, MSU-1 files) and never
+  grants wider access to the host's filesystem.
+- SNI gets a **new gRPC service, `DeviceRemexFilesystem`**, that exposes the opcodes directly,
+  with streamed reads and writes and progress.
+- The **existing `DeviceFilesystem` RPCs use Remex when the device supports it**, so file
+  operations no longer leave and re-enter the protocol. Its proto does not change (existing
+  services must not change).
+
+Defaults chosen in the spec, not yet explicitly confirmed by the user (cheap to change):
+
+- While MSU-1 is streaming, filesystem opcodes answer `BUSY` (as `$03` does), rather than
+  throttling SD access.
+- Booting a ROM stays legacy-only (`BootFile` still leaves Remex) until a later boot opcode.
+- The emulator's filesystem is off unless a root folder is configured; there is no default folder.
+- Planned firmware limits: 8 handles, 2 open files, 2 open folders, `max_path` 255, `max_io` 4096,
+  `max_crc` 65536. To be confirmed by measuring RAM (section 4).
+
+## 3. Protocol summary
+
+See `REMEX.md` for the exact formats. In short:
+
+- Hello grows to 20 bytes with `features u32`; bit 0 = filesystem.
+- New statuses `$0E BAD_PATH`, `$0F DISK_FULL` (payload `written u16`). `IO_ERROR` carries a fixed
+  list of `FRESULT` values (section 10.2).
+- Paths: `path_len u16` + UTF-8, absolute, CP1252-representable, rules in section 10.3. Names match
+  case-insensitively.
+- Handles: host-chosen IDs in one space for files and folders, with separate `max_files` and
+  `max_dirs` caps. All closed (with `f_close`) on every session reset.
+- Opcodes: `$60` info, `$61` free space, `$62` stat, `$63` mkdir, `$64` remove, `$65` rename/move,
+  `$66` set info, `$67` close all, `$68` open file, `$69` close, `$6A` read, `$6B` write, `$6C`
+  truncate, `$6D` CRC-32 (zlib-style continuation), `$6E` open folder, `$6F` read folder.
+- Writes may not start past the end of the file. `_FS_LOCK` semantics: many readers or one writer,
+  including files the firmware holds open.
+- While a game runs, at most one filesystem request per main-loop pass.
+
+## 4. Firmware (this repo, `jsd-fw`)
+
+1. **`remexfs.c`/`remexfs.h`** with the `$6x` handlers, dispatched from `remex_dispatch` in
+   `remex.c`. Handle table, `FIL`/`DIR` objects and path buffers in `IN_AHBRAM`, cleared and closed
+   by `remex_reset`. Add the hello `features` word in `remex_send_hello`.
+2. **Path decoding while receiving:** a streaming UTF-8 → CP1252 decoder (reverse of the
+   `ff_convert` table in `ccsbcs.c`) that applies the rules of section 10.3 into a 256-byte buffer.
+   Rename needs two buffers. Legacy and Remex never run at once, so the second can be the legacy
+   `fbuf`, and one file slot can reuse the legacy `fh`/`dh` in `usbinterface.c`.
+3. **Rename details:** FatFs R0.11 `f_rename` does not stop moving a folder into its own subfolder
+   (check it and answer `BAD_PATH`), and fails a case-only rename with `FR_EXIST` (go through a
+   temporary name). Replace = `f_unlink`, then `f_rename`.
+4. **Folder reads:** skip `.`, `..` and the volume label; when the long name is empty after
+   conversion, send the 8.3 name and set `flags` bit 0.
+5. **Writes:** receive ring → 512-byte chunks → `f_write`, the same pace as legacy `PUT`. A short
+   write with `FR_OK` is `DISK_FULL`. Check handle, mode and offset before writing anything.
+6. **CRC:** `crc32.h` is the standard reflected `$04C11DB7`; adapt it to zlib's continuation
+   (`crc_in` 0 starts; check the init/final XOR against `zlib.crc32`).
+7. **MSU-1 and the main loop:** `BUSY` when `!is_msu_free_to_save()` (as `op_sync_sram` does). One
+   filesystem request per pass while a game runs (the 8-per-pass loop in `remex_service`).
+8. **Turn on `_FS_LOCK`** in `ffconf.h`, sized for every file and folder the firmware can have open
+   at once (`file_handle`, `msudata`, `msuaudio`, legacy `fh`/`dh`, Remex handles). First audit
+   every `f_open`, `f_opendir`, `f_rename` and `f_unlink` caller (`fileops.c`, `msu1.c`, `cfg.c`,
+   `savestate.c`, `memory.c`, `smc.c`, menu code) for double opens or renaming open files.
+9. **Measure RAM** with `arm-none-eabi-size` for mk3 (LPC1756) and mk3-stm32 builds (built in this
+   docker repo), then set the limits. `FIL` is about 550 bytes with `_FS_TINY 0`.
+10. **`utils/remextest.py`:** tests for every opcode and status, the path-rejection list,
+    pipelined write-then-read, CRC against `zlib.crc32`, handle limits, handles closed on BREAK.
+
+## 5. Emulator (snes9x-emunwa, branch `jsd-macos-gtk`, `fxpak-remex/`)
+
+1. **Configuration:** `SNES9X_FXPAK_SD_ROOT=<dir>`. Unset: hello `features` bit 0 clear and `$6x`
+   answers `NOT_AVAILABLE`. Never fall back to the current, ROM or home folder. At startup resolve
+   the root once (`weakly_canonical`/`realpath`), require an existing folder, log it.
+2. **Separate `sandbox_fs` unit**, not mixed into the near-verbatim port of `remex.c`, so it is easy
+   to review. It owns path validation, resolution, handles, locking and error mapping.
+3. **Containment (section 14.1):**
+   - Validate every path with the section 10.3 rules (shared test vectors with the firmware).
+   - Resolve one component at a time from the root with `symlink_status`. Symlinks, junctions and
+     other reparse points, FIFOs, devices and sockets count as missing and are left out of listings.
+   - Reject Windows device names (`CON`, `NUL`, `COM1`…, any extension) on every platform.
+   - `/` cannot be removed or renamed.
+   - Threat model: loopback only, so a local process that can swap folders mid-request already has
+     the user's file access. Per-component `std::filesystem` checks are enough.
+4. **FAT behaviour:** case-insensitive lookup (exact name first, then scan the folder; needed on
+   Linux), 4 GiB − 1 size limit, FAT local date/time at 2-second resolution, attributes (folder,
+   read-only, hidden on Windows), names that are not CP1252-representable left out of listings,
+   `_FS_LOCK`-style locking among handles, free space from `statvfs`/`GetDiskFreeSpaceEx` in 32 KiB
+   clusters, `errno`/Win32 errors mapped to the `FRESULT` values.
+5. Optional SD latency model, `SNES9X_FXPAK_SD_NS`, in the style of the existing timing variables.
+6. **README:** the variable, the containment rules, the differences from hardware.
+7. Open question: should the GTK and win32 frontends get a settings field for the root folder?
+
+## 6. snes-devices (branch `remex`, `drivers/fxpakpro/`)
+
+1. **`remexsim/`:** an in-memory filesystem with FAT rules, optionally backed by a folder using the
+   emulator's containment rules. Keeps tests self-contained.
+2. **`remexfs.go`:** a file client on the Remex session.
+   - Handle IDs from the device's pool; when it is empty, requests wait rather than fail (several
+     gRPC clients share one device).
+   - Reads and writes of `max_io` bytes, with a bounded number in flight (about 4), so memory
+     requests from other clients still go out between chunks.
+   - On context cancellation, close the handle (`$69`); an atomic write also removes its temporary
+     file.
+   - Long-running requests (`$61` the first time, large writes) need timeouts of several seconds.
+3. **New `devices.RemexFilesystem` interface:** stat, info, listing, ranged read and write (on
+   `io.Reader`/`io.Writer` with progress callbacks), truncate, CRC, set info.
+4. **Existing `DeviceFilesystem` methods** (`filesystem.go`, `ls.go`, `mkdir.go`, `rm.go`, `mv.go`,
+   `putfile.go`, `getfile.go`) use Remex whenever hello has `features` bit 0; legacy only for
+   firmware without it. Keep legacy semantics:
+   - `PutFile` = open mode 2 (create or truncate), like `FA_CREATE_ALWAYS`.
+   - `RenameFile(path, newFilename)` = destination in the source's folder.
+   - `MakeDirectory` fails if the folder exists.
+   - Paths: add a leading `/`, drop a trailing one.
+   - Non-ASCII names become correct UTF-8 (legacy sent UTF-8 bytes as raw CP1252). Release-note
+     this behaviour change.
+   - `BootFile` stays legacy.
+5. **`remexdevice.go`:** update the header comment ("everything else (files, INFO, reset, boot) is
+   legacy-only"), advertise the filesystem capabilities on TCP emulator devices whose hello has
+   bit 0 (`initRemexOnly` leaves them out today). `resumeRemex` is then only needed for the
+   remaining legacy-only commands.
+6. **Error mapping**, shared by both services:
+
+   | Device | gRPC |
+   |---|---|
+   | `FR_NO_FILE`, `FR_NO_PATH` | `NotFound` |
+   | `FR_EXIST` | `AlreadyExists` |
+   | `FR_DENIED`, `FR_LOCKED` | `FailedPrecondition` |
+   | `BAD_PATH` | `InvalidArgument` |
+   | `DISK_FULL` | `ResourceExhausted` |
+   | `BUSY` | `Unavailable` |
+   | `NOT_AVAILABLE` | `FailedPrecondition` |
+
+## 7. SNI (branch `remex`)
+
+### 7.1 New service `DeviceRemexFilesystem`
+
+Next to `DeviceRemex` in `protos/sni/sni.proto`, with a new capability `RemexFilesystem = 31`.
+Handles stay inside SNI: every RPC names a path. Fields mirror the Remex wire format, compact with
+no optional fields, as in `DeviceRemex`.
+
+| RPC | Kind | Opcodes | Notes |
+|---|---|---|---|
+| `FilesystemInfo` | unary | `$60`, `$61` if `freeSpace` | Limits, card and MSU-1 state, free space. |
+| `Stat` | unary | `$62` | Size, FAT date and time, attributes, stored name, short-name flag. |
+| `ListDirectory` | server stream | `$6E`/`$6F`/`$69` | One message per `$6F` batch. |
+| `MakeDirectory` | unary | `$63` | `existOk`, `parents`. |
+| `Remove` | unary | `$64` | File or empty folder. |
+| `Rename` | unary | `$65` | Full source and destination paths (moves between folders); `replace`. |
+| `SetFileInfo` | unary | `$66` | FAT date and time, attributes and mask. |
+| `ReadFile` | server stream | `$68`/`$6A`…/`$69` | Request `path`, `offset`, `length` (0 = to the end). First response has the file size; each has `offset` and `data`. |
+| `WriteFile` | bidirectional stream | `$68`/`$6B`…/`$69`, `$6D`, `$65` | Below. |
+| `TruncateFile` | unary | `$68`/`$6C`/`$69` | |
+| `FileCRC32` | unary | `$68`/`$6D`…/`$69` | Over a range, in `max_crc` pieces. |
+
+`WriteFile`:
+
+- First message: `path`, `mode` (create new / truncate / open existing), `offset`, `totalSize`,
+  flags `atomic` and `verify`. Later messages: data chunks.
+- SNI responds with the bytes committed each time a `$6B` succeeds: real progress on the card, not
+  what gRPC has buffered.
+- Final response: size and CRC.
+- `atomic`: write a temporary name, compare the CRC, rename over the real name with replace.
+
+### 7.2 Existing `DeviceFilesystem`
+
+- Proto unchanged; `services/grpcimpl/filesystem.go` unchanged. The switch to Remex is in the driver
+  (section 6.4).
+- `PutFile`/`GetFile` still move whole files; their doc comments should point new clients to
+  `DeviceRemexFilesystem`.
+- Fix the `DeviceRemex` doc comment that says "a file operation, for example, briefly leaves Remex";
+  only the remaining legacy-only commands (`BootFile`, reset, INFO) do.
+
+### 7.3 Tests
+
+End-to-end in `services/grpcimpl` against `remexsim` (like `remex_test.go`):
+
+- streamed read and write with progress;
+- cancelling mid-stream (handle closed, temporary file removed);
+- handle exhaustion with several clients at once (requests wait);
+- a file operation during a running `WatchMemory` stream: no gap in events, no session reset;
+- the existing `DeviceFilesystem` tests against both the legacy fake and `remexsim`.
+
+`go.mod` still needs bumping to the snes-devices commit once pushed (works locally via `go.work`).
+
+## 8. Order of work
+
+1. ~~Spec (`REMEX.md` section 10, 14.1)~~: done, `e7b7c07`.
+2. snes-devices: `remexsim`, `remexfs.go`, `DeviceFilesystem` on Remex.
+3. snes9x-emunwa: `sandbox_fs` and the opcodes; run `remextest.py` against it with a temporary root.
+4. SNI: `DeviceRemexFilesystem` proto, service, capability, tests.
+5. Firmware: RAM measurement, `_FS_LOCK` audit, `remexfs.c`, `remextest.py`.
+6. Hardware: throughput, watcher gaps during uploads, MSU-1 `BUSY`, `_FS_LOCK` regressions, pulling
+   DTR mid-write and checking the card.
+
+Steps 2–4 can be verified end to end without hardware, as the rest of Remex was.
+
+## 9. Open questions
+
+1. Uploads during MSU-1 playback: `BUSY` (spec default) or throttled SD access?
+2. A Remex boot opcode, so `BootFile` stops leaving the session.
+3. A root-folder setting in the emulator's GTK and win32 frontends.
+4. Does the menu need a nudge to re-read a folder the host changed while it was displayed?
