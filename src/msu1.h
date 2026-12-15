@@ -39,6 +39,8 @@
 
 int msu1_check(uint8_t*);
 int msu1_loop(void);
+int is_msu_free_to_save(void);
+void msu_mark_saved(void);
 
 uint8_t msu_readbyte(uint16_t addr);
 uint16_t msu_readshort(uint16_t addr);

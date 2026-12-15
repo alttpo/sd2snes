@@ -50,6 +50,7 @@
 #include "cheat.h"
 #include "yaml.h"
 #include "savestate.h"
+#include "usbext.h"
 
 static inline void __DMB2(void) { asm volatile ("dmb" ::: "memory"); }
 
@@ -83,7 +84,9 @@ static inline void __DMB2(void) { asm volatile ("dmb" ::: "memory"); }
   OP(USBINT_SERVER_STATE_HANDLE_REQDAT)     \
   OP(USBINT_SERVER_STATE_HANDLE_STREAM)     \
                                             \
-  OP(USBINT_SERVER_STATE_HANDLE_LOCK)
+  OP(USBINT_SERVER_STATE_HANDLE_LOCK)       \
+                                            \
+  OP(USBINT_SERVER_STATE_HANDLE_WATCH)
 enum usbint_server_state_e { FOREACH_SERVER_STATE(GENERATE_ENUM) };
 #ifdef DEBUG_USB
 static const char *usbint_server_state_s[] = { FOREACH_SERVER_STATE(GENERATE_STRING) };
@@ -125,7 +128,17 @@ enum usbint_server_stream_state_e { FOREACH_SERVER_STREAM_STATE(GENERATE_ENUM) }
   OP(USBINT_SERVER_OPCODE_STREAM)               \
   OP(USBINT_SERVER_OPCODE_TIME)                 \
                                                 \
-  OP(USBINT_SERVER_OPCODE_RESPONSE)             
+  OP(USBINT_SERVER_OPCODE_RESPONSE)             \
+                                                \
+  OP(USBINT_SERVER_OPCODE_STAT)                 \
+  OP(USBINT_SERVER_OPCODE_CRC32)                \
+  OP(USBINT_SERVER_OPCODE_TRUNCATE)             \
+  OP(USBINT_SERVER_OPCODE_SETINFO)              \
+  OP(USBINT_SERVER_OPCODE_SRAM)                 \
+  OP(USBINT_SERVER_OPCODE_WATCH)                \
+  OP(USBINT_SERVER_OPCODE_WATCH_GET)            \
+  OP(USBINT_SERVER_OPCODE_WATCH_PUT)            \
+  OP(USBINT_SERVER_OPCODE_WATCH_END)
 enum usbint_server_opcode_e { FOREACH_SERVER_OPCODE(GENERATE_ENUM) };
 #ifdef DEBUG_USB
 static const char *usbint_server_opcode_s[] = { FOREACH_SERVER_OPCODE(GENERATE_STRING) };
@@ -151,6 +164,7 @@ static const char *usbint_server_space_s[] = { FOREACH_SERVER_SPACE(GENERATE_STR
   OP(USBINT_SERVER_FLAGS_CLRX=4)               \
   OP(USBINT_SERVER_FLAGS_SETX=8)               \
   OP(USBINT_SERVER_FLAGS_STREAMBURST=16)       \
+  OP(USBINT_SERVER_FLAGS_EXT=32)               \
   OP(USBINT_SERVER_FLAGS_NORESP=64)            \
   OP(USBINT_SERVER_FLAGS_64BDATA=128)
 enum usbint_server_flags_e { FOREACH_SERVER_FLAGS(GENERATE_ENUM) };
@@ -168,6 +182,21 @@ volatile enum usbint_server_state_e server_state = USBINT_SERVER_STATE_IDLE;
 volatile enum usbint_server_stream_state_e stream_state;
 static int reset_state = 0;
 volatile static int cmdDat = 0;
+// counts received commands, so that an extension command's end does not
+// overwrite the state of a command that arrived after its data phase
+volatile static unsigned cmdSeq = 0;
+// set by a USB (re)configuration: reset all command state, as when the port closes
+volatile static uint8_t commReset = 0;
+// a GET cut short by recovery left usbint_handler_dat's count behind
+volatile static uint8_t datRestart = 0;
+// counts those resets, so that a blocked send can give up
+volatile static unsigned commGen = 0;
+// counts DTR drops: a close and reopen between two checks still resets
+volatile static unsigned dtrDrops = 0;
+// cmdSeq at the last drop or reconfiguration: a command received after it
+// belongs to the new connection and survives the reset
+volatile static unsigned resetSeq = 0;
+
 volatile static unsigned connected = 0;
 
 struct usbint_server_info_t {
@@ -212,7 +241,27 @@ static enum usbint_fi_flags_e fiFlags = USBINT_FI_FLAGS_NONE;
 extern cfg_t CFG;
 
 // reset
+// after a reset, bytes are dropped until a packet starts a command
+volatile static uint8_t rxResync = 0;
+
+// USB IRQ: forget what was being received, at once. Data the old
+// connection still had on its way is dropped until the next command.
+static void usbint_reset_rx(void) {
+    cmdDat = 0;
+    recv_buffer_offset = 0;
+    resetSeq = cmdSeq;
+    rxResync = 1;
+}
+
 void usbint_set_state(unsigned open) {
+    if (!open) {
+        dtrDrops++;
+        usbint_reset_rx();
+        // forget a block the host no longer reads
+        CDC_block_conf();
+        // and data it sent that was not read yet
+        CDC_BulkOut_drop();
+    }
     connected = open;
 }
 
@@ -224,9 +273,24 @@ void usbint_set_state(unsigned open) {
 // - Support multiple commands in IO commands in flight.
 // - Separate input/output USB IRQ disable.
 
+// BREAK state (usbint_break). Data the host sent before the break may reach
+// the device after it (the break comes on the control pipe), so OUT data is
+// dropped while the break is on and for a moment after it ends.
+#define BREAK_DROP_TICKS (3)
+static volatile tick_t breakStart, breakDropUntil;
+static volatile uint8_t breakOn = 0;
+static volatile uint8_t breakRestart = 0;
+
 // collect a flit
 void usbint_recv_flit(const unsigned char *in, int length) {
     //if (!length) return;
+
+    if (breakOn || (int)(breakDropUntil - getticks()) > 0) return;
+
+    if (rxResync) {
+        if (length < 4 || in[0] != 'U' || in[1] != 'S' || in[2] != 'B' || in[3] != 'A') return;
+        rxResync = 0;
+    }
 
     // read in new flit
     unsigned bytesRead = min(length, (!cmdDat ? USB_BLOCK_SIZE : server_info.block_size) - recv_buffer_offset);
@@ -246,7 +310,7 @@ void usbint_recv_flit(const unsigned char *in, int length) {
             server_info.cmd_size = USB_BLOCK_SIZE;
         }
         else if (old_recv_buffer_offset < 64 && 64 <= recv_buffer_offset) {
-            server_info.cmd_size = (recv_buffer[4] == USBINT_SERVER_OPCODE_VGET || recv_buffer[4] == USBINT_SERVER_OPCODE_VPUT) ? 64 : 512;
+            server_info.cmd_size = (recv_buffer[4] == USBINT_SERVER_OPCODE_VGET || recv_buffer[4] == USBINT_SERVER_OPCODE_VPUT || usbext_cmd_size(recv_buffer)) ? 64 : 512;
         }
     }
 
@@ -288,15 +352,21 @@ void usbint_recv_block(void) {
         //PRINT_MSG("[ cmd]");
 
         if (cmd_buffer[0] == 'U' && cmd_buffer[1] == 'S' && cmd_buffer[2] == 'B' && cmd_buffer[3] == 'A') {
-            if (cmd_buffer[4] == USBINT_SERVER_OPCODE_PUT || cmd_buffer[4] == USBINT_SERVER_OPCODE_VPUT) {
+            // extension commands decide for themselves (-1: legacy rule)
+            int dat = usbext_recv_cmd(cmd_buffer);
+            if (dat < 0) dat = cmd_buffer[4] == USBINT_SERVER_OPCODE_PUT || cmd_buffer[4] == USBINT_SERVER_OPCODE_VPUT;
+            if (dat) {
                 // put operations require
                 cmdDat = 1;
+                // a data phase cut short by a closed port left count behind
+                count = 0;
             }
             //PRINT_FUNCTION();
             //PRINT_MSG("[ cmd]");
 
             //PRINT_STATE(server_state);
             server_state = USBINT_SERVER_STATE_HANDLE_CMD;
+            cmdSeq++;
             //PRINT_STATE(server_state);
 
             //PRINT_CMD(cmd_buffer);
@@ -306,7 +376,13 @@ void usbint_recv_block(void) {
     else {
         // data operations
 
-        if (server_info.space == USBINT_SERVER_SPACE_FILE) {
+        if (usbext_recv_owned()) {
+            // WATCH region list, WATCH_PUT data, PUT+EXT file data
+            UINT n = min(server_info.block_size, server_info.size - count);
+            usbext_recv_data(recv_buffer, n);
+            count += n;
+        }
+        else if (server_info.space == USBINT_SERVER_SPACE_FILE) {
             UINT bytesRecv = 0;
             server_info.error |= f_lseek(&fh, count);
             do {
@@ -373,7 +449,7 @@ void usbint_recv_block(void) {
         }
 
         if (count >= server_info.size) {
-            if (server_info.space == USBINT_SERVER_SPACE_FILE) {
+            if (server_info.space == USBINT_SERVER_SPACE_FILE && !usbext_recv_owned()) {
                 f_close(&fh);
             }
             //PRINT_FUNCTION();
@@ -404,9 +480,56 @@ void usbint_recv_block(void) {
 
 // send a block
 void usbint_send_block(int blockSize) {
+    unsigned gen = commGen;
     // FIXME: don't need to double buffer anymore if using interrupt
-    while(CDC_block_send((unsigned char*)send_buffer[send_buffer_index], blockSize) == -1) { usbint_check_connect(); }
+    while(CDC_block_send((unsigned char*)send_buffer[send_buffer_index], blockSize) == -1) {
+        usbint_check_connect();
+        // the port was closed or USB reconfigured: nobody reads this any more
+        if (gen != commGen) return;
+    }
     send_buffer_index = (send_buffer_index + 1) & 0x1;
+}
+
+// BREAK (CDC SEND_BREAK, USB IRQ): reset the command state as closing the
+// port does, so a host can get the device back without reopening the port.
+// A break held for a second or longer restarts the device, as POWER_CYCLE
+// does, for when the main loop is stuck. duration: 0xFFFF = on until a
+// request with 0, else the break's length in ms.
+#define BREAK_RESTART_TICKS (100)
+
+void usbint_break(unsigned duration) {
+    if (duration) {
+        dtrDrops++;
+        usbint_reset_rx();
+        CDC_block_conf();
+        CDC_BulkOut_drop();
+        if (duration == 0xFFFF) {
+            if (!breakOn) breakStart = getticks();
+            breakOn = 1;
+        } else {
+            breakDropUntil = getticks() + duration / 10 + BREAK_DROP_TICKS;
+            if (duration >= 1000) breakRestart = 1;
+        }
+    } else {
+        // hosts also clear the break when they open or close the port
+        if (breakOn) {
+            if (getticks() - breakStart >= BREAK_RESTART_TICKS) breakRestart = 1;
+            breakDropUntil = getticks() + BREAK_DROP_TICKS;
+        }
+        breakOn = 0;
+    }
+}
+
+// restart a tick or two later, once the break request is acknowledged
+void SysTick_Hook(void) {
+    static uint8_t wait = 0;
+    if (breakRestart && ++wait > 2) NVIC_SystemReset();
+}
+
+// USB (re)configured (usbuser.c)
+void usbint_bus_reset(void) {
+    usbint_reset_rx();
+    commReset = 1;
 }
 
 int usbint_server_busy() {
@@ -427,12 +550,29 @@ int usbint_rx_dat(void) { return cmdDat; }
 
 void usbint_check_connect(void) {
     static unsigned connected_prev = 0;
+    static unsigned dtrDrops_seen = 0;
 
-    if (connected_prev ^ connected) {
-        if (!connected) {
-            server_state = USBINT_SERVER_STATE_IDLE;
-            server_info.data_ready = 0;
-            cmdDat = 0;
+    unsigned drops = dtrDrops;
+    if ((connected_prev ^ connected) || commReset || drops != dtrDrops_seen) {
+        // Escape hatch: closing the port (DTR falls) or reconfiguring USB
+        // resets all command state, whatever the device was doing.
+        if (!connected || commReset || drops != dtrDrops_seen) {
+            dtrDrops_seen = drops;
+            // the receive side was reset in the IRQ (usbint_reset_rx)
+            USB_DisableIRQ();
+            commReset = 0;
+            commGen++;
+            if (cmdSeq == resetSeq) {
+                server_state = USBINT_SERVER_STATE_IDLE;
+                server_info.data_ready = 0;
+                // the IRQ may have set up another GET block before the state
+                // changed; with the endpoint empty it would never be sent
+                CDC_block_conf();
+                datRestart = 1;
+            }
+            USB_EnableIRQ();
+            // ends the watch session and the SRAM auto-save override
+            usbext_close();
         }
         //set_usb_status(connected ? USB_SNES_STATUS_SET_CONNECTED : USB_SNES_STATUS_CLR_CONNECTED);
 
@@ -457,11 +597,31 @@ int usbint_handler(void) {
             case USBINT_SERVER_STATE_HANDLE_CMD: ret = usbint_handler_cmd(); break;
             // FIXME: are these needed anymore?  PUSHDAT was for non-interrupt operation and EXE uses flags now
             case USBINT_SERVER_STATE_HANDLE_DATPUSH: ret = usbint_handler_dat(); break;
+            // watch session: evaluate the watchers
+            case USBINT_SERVER_STATE_HANDLE_WATCH:
+                usbext_poll();
+                if (!usbext_active() && server_state == USBINT_SERVER_STATE_HANDLE_WATCH) server_state = USBINT_SERVER_STATE_IDLE;
+                break;
 
             default: break;
     }
 
     return ret;
+}
+
+// run a data phase of size bytes for usbext.c, as for PUT
+void usbint_ext_data(uint32_t size) {
+    USB_DisableIRQ();
+    server_info.size = size;
+    server_state = USBINT_SERVER_STATE_HANDLE_LOCK;
+    // In a watch session the main loop sends records with the IRQ on, so the
+    // data can come before this point: CDC_BulkOut saw the server busy with
+    // the command, left the packet in the endpoint and marked it deferred. Its
+    // interrupt has been taken, so read it now, or the data phase never ends.
+    CDC_BulkOut_resume();
+    USB_EnableIRQ();
+    while (server_state == USBINT_SERVER_STATE_HANDLE_LOCK) { usbint_check_connect(); }
+    USB_EnableIRQ();
 }
 
 int usbint_handler_cmd(void) {
@@ -490,7 +650,24 @@ int usbint_handler_cmd(void) {
 
     memset((unsigned char *)send_buffer[send_buffer_index], 0, USB_BLOCK_SIZE);
 
-    switch (server_info.opcode) {
+    // extensions: new opcodes, file opcodes with EXT, the watch session
+    struct usbext_xfer xfer;
+    unsigned seq = cmdSeq;
+    int ext = usbext_cmd(&fh, &xfer);
+    if (ext == USBEXT_DONE) {
+        USB_DisableIRQ();
+        if (seq == cmdSeq && connected) server_state = usbext_active() ? USBINT_SERVER_STATE_HANDLE_WATCH : USBINT_SERVER_STATE_IDLE;
+        USB_EnableIRQ();
+        return ret;
+    }
+    if (ext == USBEXT_CONT) {
+        // GET+EXT: the legacy GET data phase, from an offset
+        server_info.offset = xfer.offset;
+        server_info.size = server_info.total_size = xfer.size;
+        server_info.error = xfer.status;
+    }
+
+    if (ext == USBEXT_NONE) switch (server_info.opcode) {
     case USBINT_SERVER_OPCODE_GET: {
         if (server_info.space == USBINT_SERVER_SPACE_FILE) {
             fi.lfname = fbuf;
@@ -741,6 +918,9 @@ int usbint_handler_cmd(void) {
         send_buffer[send_buffer_index][10] =  current_cfg       & 0xFF;
         send_buffer[send_buffer_index][11] = (current_cfg >> 8) & 0xFF;
 
+        // protocol extensions: capabilities and limits
+        usbext_info(send_buffer[send_buffer_index]);
+
         // capabilities
         // TODO v1.11.2+
         // USB interface command/request capabilites
@@ -805,6 +985,10 @@ int usbint_handler_cmd(void) {
 int usbint_handler_dat(void) {
     int ret = 0;
     static int count = 0;
+    if (datRestart) {
+        datRestart = 0;
+        count = 0;
+    }
     int bytesSent = 0;
     int streamEnd = 0;
 

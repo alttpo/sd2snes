@@ -1,5 +1,19 @@
 Unreleased
 ==========
+ * [All] USB: protocol extensions (see README.USB-Extensions.md), advertised
+         in INFO:
+         - file stat, CRC-32, truncate and set-info opcodes; ranged file
+           reads and writes; move with replace
+         - SRAM control: auto-save override for the running game and save
+           on request
+         - watch sessions: the device sends memory regions when an SNES
+           counter byte changes, plus multi-region reads and writes
+ * [All] USB: closing the port or reconfiguring the device resets all
+         command state
+ * [All] USB: BREAK resets all command state without closing the port; a
+         BREAK held for a second or longer restarts the device
+ * [All] USB: fix a GET after one that was cut short reading from the
+         old position; fix a reply that could stay unsent after recovery
  * [Mk3] Faster MCU reads of SNES memory (such as USB GET): the SPI read
          loops no longer straddle flash accelerator lines
  * [All] USB: fix VGET and VPUT with fewer than 8 regions taking bytes 64-67

@@ -54,6 +54,7 @@ extern void CDC_BulkIn                   (void);
 extern void CDC_BulkIn_                   (void);
 extern void CDC_BulkOut                  (void);
 extern void CDC_BulkOut_resume           (void);
+extern void CDC_BulkOut_drop             (void);
 
 /* CDC Notification Callback Function */
 extern void CDC_NotificationIn           (void);

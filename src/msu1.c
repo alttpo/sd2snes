@@ -76,6 +76,11 @@ int is_msu_free_to_save() {
     && (msu_data_usage == MSU_IDLE);
 }
 
+/* SRAM was just saved: make the current contents the baseline */
+void msu_mark_saved(void) {
+  msu_last_crc = calc_sram_crc(SRAM_SAVE_ADDR + romprops.srambase, romprops.sramsize_bytes, 0);
+}
+
 /* check if SRAM content has changed and save
  * immediate: 0 = do not check if last check is less than one one second ago
  *            1 = check immediately

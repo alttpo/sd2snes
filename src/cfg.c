@@ -644,8 +644,24 @@ uint16_t cfg_buttons_string2bits(char *str) {
   return input;
 }
 
+/* runtime override of enable_autosave set over USB (-1 = none).
+   Never written to the config file. */
+static int8_t autosave_override = -1;
+
+void cfg_set_autosave_override(int8_t enable) {
+  autosave_override = enable;
+}
+
+int8_t cfg_get_autosave_override(void) {
+  return autosave_override;
+}
+
+uint8_t cfg_is_autosave_enabled() {
+  return (autosave_override >= 0) ? autosave_override : CFG.enable_autosave;
+}
+
 uint8_t cfg_is_msu1_autosave_enabled() {
-  return CFG.enable_autosave && CFG.enable_autosave_msu1;
+  return cfg_is_autosave_enabled() && CFG.enable_autosave_msu1;
 }
 
 int cfg_get_stringvalue(const char *key, char *target, size_t count) {

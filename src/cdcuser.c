@@ -283,9 +283,7 @@ uint32_t CDC_SetControlLineState (unsigned short wControlSignalBitmap) {
   Return Value: 1 - Success, 0 - Error
  *---------------------------------------------------------------------------*/
 uint32_t CDC_SendBreak (unsigned short wDurationOfBreak) {
-
-  /* ... add code to handle request */
-  printf("break: %04x\n",wDurationOfBreak);
+  usbint_break(wDurationOfBreak);
   return (1);
 }
 
@@ -417,6 +415,14 @@ void CDC_BulkIn(void) {
   Parameters:   none
   Return Value: none
  *---------------------------------------------------------------------------*/
+/* port closed, USB configured or BREAK: drop what the old connection left */
+void CDC_BulkOut_drop(void) {
+#ifdef USB_EP_OUT_KEEPS_UNREAD
+  while (USB_EPHasData(CDC_DEP_OUT)) USB_ReadEP(CDC_DEP_OUT, &BulkBufOut[0]);
+  cdc_bulkOUT_deferred = 0;
+#endif
+}
+
 void CDC_BulkOut(void) {
   int numBytesRead;
 

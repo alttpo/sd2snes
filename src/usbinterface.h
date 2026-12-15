@@ -51,11 +51,12 @@
    6      2   feature flags (U16LE; FPGA feature enable bits)
    8      2   reserved (0; possibly additional FPGA feature flags)
   10      2   various state flags (U16LE; e.g. savestate enabled flag)
-  12      4   reserved (0)
+  12      4   extension capabilities (U32BE; README.USB-Extensions.md)
   16    240   current ROM file name
  256      4   FWVER magic (U32BE)
  260     64   firmware version string (e.g. 'v1.11.1')
  324     64   name of device (e.g. "sd2snes Mk.II", "FXPAK PRO STM32")
+ 388     12   extension version and limits (README.USB-Extensions.md)
 
 
 */
@@ -106,6 +107,7 @@
 
 // CDC SIDE FLIT COLLECTION
 // reset state
+void usbint_break(unsigned duration);
 void usbint_set_state(unsigned open);
 // collect a flit
 void usbint_recv_flit(const unsigned char *in, int length);
@@ -125,6 +127,8 @@ int usbint_handler(void);
 int usbint_handler_cmd(void);
 int usbint_handler_dat(void);
 int usbint_handler_exe(void);
+void usbint_ext_data(uint32_t size);
+void usbint_bus_reset(void);
 void usbint_check_connect(void);
 
 #endif

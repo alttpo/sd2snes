@@ -42,6 +42,7 @@
 #include "rtc.h"
 #include "cfg.h"
 #include "usbinterface.h"
+#include "msu1.h"
 #include "sgb.h"
 #include "version.h"
 #include "hwinfo.h"
@@ -325,7 +326,7 @@ uint8_t snes_main_loop() {
   /* save the GB RTC if enabled */
   sgb_gtc_save(file_lfn);
 
-  if(romprops.sramsize_bytes && CFG.enable_autosave) {
+  if(romprops.sramsize_bytes && cfg_is_autosave_enabled()) {
     uint32_t crc_bytes = min(romprops.sramsize_bytes - saveram_offset, SRAM_REGION_SIZE);
     saveram_crc = calc_sram_crc(SRAM_SAVE_ADDR + romprops.srambase + saveram_offset, crc_bytes, saveram_crc);
     saveram_offset += crc_bytes;
@@ -382,6 +383,16 @@ uint8_t snes_main_loop() {
   }
 
   return snes_get_mcu_cmd();
+}
+
+/* SRAM was just saved outside the auto-save logic (a USB request):
+   restart change detection so the same contents are not saved again */
+void autosave_mark_saved(void) {
+  diffcount = 0;
+  samecount = 0;
+  didnotsave = 0;
+  save_failed = 0;
+  if(romprops.has_msu1) msu_mark_saved();
 }
 
 /*

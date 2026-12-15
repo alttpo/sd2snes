@@ -27,6 +27,7 @@
 #include "usbcore.h"
 #include "usbuser.h"
 #include "cdcuser.h"
+#include "usbinterface.h"
 
 extern unsigned char soft_bulkin_int;
 
@@ -122,6 +123,9 @@ void USB_Configure_Event (void) {
     /* add your code here */
     //saturnu new - org: not there:>
 	CDC_block_conf ();
+	CDC_BulkOut_drop ();
+    /* reset the USB command state too (usbinterface.c) */
+    usbint_bus_reset();
   }
 }
 #endif

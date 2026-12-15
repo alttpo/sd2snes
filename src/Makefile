@@ -84,7 +84,7 @@ SRC += memory.c filetypes.c faulthandler.c sort.c crc32.c cic.c
 SRC += cli.c ymodem.c msu1.c crc16.c sysinfo.c exodecrunch.c exomem.c
 SRC += cfg.c cheat.c yaml.c savestate.c sgb.c hwinfo.c skinconv.c
 
-SRC += usbdesc.c usbcore.c usbuser.c cdcuser.c usbinterface.c
+SRC += usbdesc.c usbcore.c usbuser.c cdcuser.c usbinterface.c usbext.c
 
 # List Assembler source files here.
 #     Make them always end in a capital .S.  Files ending in a lowercase .s
