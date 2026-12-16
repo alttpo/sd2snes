@@ -10,8 +10,9 @@ Additions to the `USBA` command protocol (`src/usbinterface.c`):
   optional replace.
 - **SRAM control** `$14 SRAM`: auto-save override and save on request.
 - **Watch sessions** `$15 WATCH`, `$16 WATCH_GET`, `$17 WATCH_PUT`, `$18 WATCH_END`: the device sends
-  chosen memory regions unprompted each time an SNES-side counter byte reaches a chosen value, and
-  serves many-region reads and writes with 64-byte commands and unpadded replies.
+  chosen memory regions unprompted each time a watched byte (typically a frame counter the SNES
+  increments) changes to a chosen value modulo 2^`k`, and serves many-region reads and writes with
+  64-byte commands and unpadded replies.
 - **Recovery**: closing the port, a USB reset or a BREAK resets all command state (section 11.1).
 
 Existing opcodes behave as before. Hosts detect support with `INFO` and the `EXT` flag (section 4).
@@ -185,79 +186,114 @@ first and continues in area 2. A host reads them the same way:
 - A record never crosses the end of its area. If the `len` byte or the payload would run past it,
   ignore that record and the rest of the area.
 - Skip records with tags you do not know, by `len`.
-- A record's payload may grow in a later version: read the fields you know and skip the rest of
-  `len`. A record shorter than the fields you need is unusable: treat it as absent.
+- Read a payload as its tag's entry below says. One that entry calls unusable counts as absent.
 - Do not depend on record order. A tag appears at most once.
 
 | Tag | Record |
 |---|---|
 | `$00` | end of area |
-| `$01` | USB extensions (this document), below |
-| `$02`–`$FE` | free: given out in this table, one per feature or firmware fork that asks for one |
+| `$01` | `ext_caps`: capability bits (below) |
+| `$02` | `ext_version`: 1 |
+| `$03` | `max_watchers`: watchers per session (16) |
+| `$04` | `max_regions`: regions per session, all watchers together (256) |
+| `$05`–`$FE` | free: given out in this table, one per value that a feature or firmware fork asks for |
 | `$FF` | reserved |
 
-A firmware fork that wants to report its own information (counters, capabilities of its own
-commands) asks for a tag, which is added to this table with a pointer to the fork's description of
-the payload. Hosts read only the tags they know, so records from forks never disturb others.
+Values in parentheses are this firmware's; hosts must use the reported ones.
 
-`$01` USB extensions, `len` ≥ 8:
+Tags `$01`–`$04` each hold one unsigned big-endian integer, `len` bytes wide (1–8): read the whole
+payload as the value. Firmware may send a value wider than it needs. A record with `len` 0 or over 8
+is unusable: treat it as absent.
 
-| Payload offset | Size | Field |
-|---|---|---|
-| 0 | 4 | `ext_caps u32`: capability bits (below) |
-| 4 | 1 | `ext_version u8`: 1 |
-| 5 | 1 | `max_watchers u8`: watchers per session (16) |
-| 6 | 2 | `max_regions u16`: regions per session, all watchers together (256) |
+Each value has its own tag so that a firmware can report the parts of this document it implements and
+nothing else. A fork that has only `$10 CRC`, say, sends `$01` with bit 0 set and no other record.
+A fork that wants to report something of its own (counters, limits of its own commands) asks for a tag,
+which is added to this table with a pointer to the fork's description of the payload. Hosts read only
+the tags they know, so records from forks never disturb others.
 
-This firmware sends `$01` at byte 24 (`01 08`, then the payload) and nothing else.
+This firmware sends, from byte 24: `01 08` and `ext_caps` as 8 bytes, `02 01 01`, `03 01 10`,
+`04 02 01 00`.
+
+`ext_caps` is big-endian, like every integer record: this firmware sends 8 bytes, and bit `i` has
+the value 2^`i`, so bits 0–7 are in the last byte. Bits 0–4 are features sd2snes+ also has
+(its `NB_CAP3_*` names in parentheses); the rest are this document's.
 
 | `ext_caps` bit | Feature |
 |---|---|
-| 0 | `$10 CRC` with its length, `$11 STAT`, `$12 TRUNCATE`, `$13 SETINFO` (section 6.1) |
-| 1 | `EXT` on file-space `GET`, `PUT`, `MV` (section 6.2) |
-| 2 | `$14 SRAM` (section 8) |
-| 3 | Watch sessions, `$15 WATCH` to `$18 WATCH_END` (section 5) |
-| 4 | BREAK resets command state (section 11.1) |
-| 5–31 | reserved, 0 |
+| 0 | `$10 CRC`: paths, resume (section 6.1) |
+| 1 | `$10 CRC`: `length` at 252 (section 6.1) |
+| 2 | `$10 CRC`: mode 1, sd2snes+'s key mode (`FILEKEY`; its `src/filecrc.h`) |
+| 3 | `EXT` on file-space `GET` and `PUT`: `offset` at 248 (`FILEOFF`; section 6.2) |
+| 4 | `GET` + `EXT`: a non-zero `length` is a maximum (`FILELEN`; section 6.2) |
+| 5 | `MV` + `EXT` (section 6.2) |
+| 6 | `$11 STAT` (section 6.1) |
+| 7 | `$11 STAT` + `EXT`: volume size and free space (section 6.1) |
+| 8 | `$12 TRUNCATE` (section 6.1) |
+| 9 | `$13 SETINFO` (section 6.1) |
+| 10 | `$14 SRAM` (section 8) |
+| 11 | Watch sessions, `$15 WATCH` to `$18 WATCH_END` (section 5); needs `$03` and `$04` |
+| 12 | BREAK resets command state (section 11.1) |
+| 13–63 | reserved, 0 |
+
+This firmware sets bits 0, 1 and 3–12 (`$1FFB`).
 
 Check the bit before using a feature: older firmware ignores `EXT` (a ranged `GET` silently reads from
-the start of the file). Values in parentheses are this firmware's; hosts must use the reported ones.
+the start of the file).
 
 ## 5. Watches and watch sessions
 
-A **watcher** reads one byte `b` at `b_addr`. When `b` matches `n` modulo 2^`k`, the device reads the
-watcher's regions and sends them as an **event**. Intended use: SNES code increments a counter once
-per frame after the frame's work, and `b_addr` points at its low byte; the watcher then fires every
-2^`k` frames at phase `n`. A game's own frame counter often works.
+A **watcher** watches one byte, `b`, at `b_addr` in the space `b_space`. It keeps the value of `b` it
+last saw, its **stored value**. A value `v` **matches** the watcher when `v` mod 2^`k` = `n`: the low
+`k` bits of `v` equal `n`. When `b` changes to a matching value, the watcher **fires**: the device
+reads the watcher's regions and sends them as an **event**.
+
+Intended use: SNES code increments a counter once per frame after the frame's work, and `b_addr`
+points at its low byte. The watcher then fires every 2^`k` frames, on the frames where `b` mod
+2^`k` = `n`. A game's own frame counter often works.
+
+With `k` = 0 every value matches (`v` mod 1 is always 0, and `n` must be 0): the watcher fires on
+every change of `b`, which for a frame counter is every frame.
 
 A session starts with `$15 WATCH` and ends with `$18 WATCH_END`. While it is open the device sends only
-**records** (section 5.3) and accepts only `$16 WATCH_GET`, `$17 WATCH_PUT` and `$18 WATCH_END`.
+**records** (section 5.4) and accepts only `$16 WATCH_GET`, `$17 WATCH_PUT` and `$18 WATCH_END`.
 
 ### 5.1 Evaluation
 
-During a session the device evaluates watchers, in index order, whenever its main loop services USB
-(menu, game, MSU-1 and system information loops). For each watcher:
+The stored value is first set when the session opens: right after the `$15 WATCH` response, the
+device reads each watcher's `b` and stores it, without firing. From then on, the device evaluates
+the watchers, in index order, whenever its main loop services USB (in the menu, game, MSU-1 and system
+information loops). For each watcher:
 
-1. Read `b`.
-   - Watchers with the same `b_addr` share one read per pass, unless 16 ms or more have passed since
-     it (earlier events took that long).
-   - An event's regions can therefore be read up to 16 ms after its `b`; include `b_addr` among the
-     regions to get both from the same frame.
-2. If `b` equals the stored value, do nothing.
-3. Otherwise:
-   - Each value strictly between the stored value and `b` (counting up modulo 256) that matches is a
-     **skip**
-   - `b` is stored
-   - If `b` matches, the watcher **fires**: the device reads the regions and sends an event
-   - If the IN endpoint still holds data handed to it 2 ms or more earlier (the host is behind), it
-     sends nothing and counts a skip instead
+1. Read `b`. Watchers with the same `b_space` and `b_addr` share one read per pass, unless 16 ms or
+   more have passed since that read (events earlier in the pass took that long).
+2. If `b` equals the stored value, the watcher is done for this pass.
+3. Count a **skip** for each matching value that `b` passed through unseen: the values after the stored
+   value and before `b`, counting up and wrapping from `$FF` to `$00` (from `$FE` to `$02`, these are
+   `$FF`, `$00` and `$01`). This assumes `b` counts up by 1.
+4. Store `b`.
+5. If `b` matches, fire. If the host is behind (the IN endpoint still holds data handed to it 2 ms
+   or more earlier), send nothing and count a skip instead.
 
-The skip count saturates at 255 and resets with each event. With a counter that increments once per
-frame, every matching frame is delivered or counted, as long as fewer than 256 frames pass between
-evaluations (SD writes, SRAM saves and other events delay evaluation). With any other `b`, the watcher
-fires on every change to a matching value but skip counts are meaningless.
+Each watcher keeps a skip count. Its next event reports the count (`skipped`, section 5.4), which then
+restarts at 0. The count does not wrap: it stays at 255 once it gets there.
 
-When the session opens, each `b` is read and stored without firing.
+A watcher reads its regions as soon as it fires, with no wait. The SNES keeps running meanwhile, so
+an event is not a snapshot:
+
+- The device fills one 512-byte buffer and starts the next only once USB has taken the previous one so
+  it is never more than about 1 ms ahead of the wire. The spread between an event's first and last
+  regions is therefore about its size divided by the throughput: about 16 ms for 9 KiB at 540 KB/s.
+- A watcher that shares its read of `b` (step 1) can fire on a value read earlier in the pass, while
+  events before it were sent: at most 16 ms earlier.
+
+To check that region data comes from the frame of `b`, include `b_addr` among the regions next to that
+data (with `r_space` = `b_space`). If the copy in the event differs from `b`, the frame moved on during
+the read.
+
+With a counter that counts up by 1 once per frame, every matching frame is either delivered or counted
+as skipped, as long as fewer than 256 frames pass between evaluations (SD writes, SRAM saves and other
+operations delay them). With any other `b`, the watcher still fires on every change to a matching
+value, but its skip counts mean nothing.
 
 **Bandwidth.** Events, `$16 WATCH_GET` and `$17 WATCH_PUT` share the device's USB throughput, about
 9 KiB per 60 Hz frame (about 540 KB/s on an FXPAK Pro). Beyond that, events are skipped and counted.
@@ -265,38 +301,64 @@ No budget is enforced; hosts combining several clients' watches should keep each
 
 ### 5.2 `$15` WATCH
 
-`space` = 1 (SNES). Flags: `64BDATA` sets this command's data block size; `EXT` makes the session's
-records **packed** (recommended); without `EXT`, records are padded to `B` = 64 with `64BDATA`,
-else 512. `NORESP` must not be set.
+`space` = 1 (SNES); other values are reserved. Each watcher names its own spaces. Flags: `64BDATA`
+sets the size of this command's data blocks; `EXT` makes the session's records packed instead of
+padded (section 5.4). `NORESP` must not be set.
 
 | Offset | Size | Field |
 |---|---|---|
 | 7 | 1 | `W u8`: watchers, 0 to `max_watchers` |
 | 8 | 2 | `N u16`: total regions, 0 to `max_regions` |
-| 10 | 6 × `W` | watcher entries |
-| 10 + 6`W` | 4 × `N` | region entries (section 9), all watchers' in watcher order |
+| 10 | 8 × `W` | watcher entries |
+| 10 + 8`W` | 4 × `N` | region entries (section 9): watcher 0's `R`, then watcher 1's, and so on |
 
 | Watcher entry offset | Size | Field |
 |---|---|---|
-| 0 | 3 | `b_addr u24` |
-| 3 | 1 | `k u8`, 0–8 |
-| 4 | 1 | `n u8`, < 2^`k` |
-| 5 | 1 | `R u8`: this watcher's region count; the `R`s sum to `N` |
+| 0 | 1 | `b_space u8`: the space of `b_addr`, 1 (SNES) or 3 (CMD) |
+| 1 | 3 | `b_addr u24` |
+| 4 | 1 | `k u8`: 0–8 |
+| 5 | 1 | `n u8`: below 2^`k` (so 0 when `k` = 0) |
+| 6 | 1 | `r_space u8`: the space of this watcher's regions, 1 (SNES) or 3 (CMD) |
+| 7 | 1 | `R u8`: this watcher's region count; the `R`s sum to `N` |
 
-Watcher `i`'s ID is `i`. A watcher may have no regions. `W` = 0 opens a session for `$16 WATCH_GET` and
-`$17 WATCH_PUT` only.
+`b_addr` and the region addresses are 24-bit addresses within their space, as `GET` and `PUT` take
+them in that space:
 
-The command is one stream of 10 + 6`W` + 4`N` bytes: the command block, then data blocks (size per
+- SNES space (1): the FXPAK's memory map, not the SNES CPU's. ROM starts at `$000000`, SRAM at
+  `$E00000`, and WRAM is `$F50000`–`$F6FFFF` (WRAM `$7E0010` is `$F50010`). Every 24-bit address is valid.
+- CMD space (3): the FXPAK's command buffer, which the SNES also reads and writes, at the addresses
+  the SNES uses for it. For example, the SNES clears `$2C00` after running code placed in the buffer.
+  `b_addr` must be below `$10000`, and a region must not extend past `$FFFF`.
+
+A watcher may fire on a byte in one space and read regions in the other. Watcher `i`'s ID is `i`. A
+watcher may have no regions. `W` = 0 opens a session for `$16 WATCH_GET` and `$17 WATCH_PUT` only.
+
+The command is one stream of 10 + 8`W` + 4`N` bytes: the command block, then data blocks (size per
 `64BDATA`, last one padded) if longer. Entries may span blocks. The host always sends the blocks `W`
 and `N` call for, even if out of range. The device validates after receiving everything and sends a
 response block with size 0; `OK` means the session is open.
 
-Errors (no session): `BAD_ARGUMENT` (`W`, `N`, the `R` sum, `k`, `n`, a region past `$FFFFFF`, `space`).
+Errors (no session): `BAD_ARGUMENT` (`space`, `W`, `N`, the `R` sum, `b_space`, `r_space`, a CMD-space
+`b_addr` of `$10000` or more, `k`, `n`, a region past the end of its space).
 
-### 5.3 Records
+### 5.3 Short commands
 
-Packed records follow each other with no padding. Padded records start on a `B`-byte boundary and are
-zero-padded to a multiple of `B`. Each begins with a 4-byte header:
+With `EXT`, `$16 WATCH_GET`, `$17 WATCH_PUT` and `$18 WATCH_END` use **64-byte command blocks**, as
+`VGET`/`VPUT` do. Fields keep their offsets and end at byte 63, so a short command carries at most
+14 regions. Both sizes may be mixed in a session.
+
+`EXT` on these opcodes sets only the command's size. Whether a session's records are packed is set
+once, by `EXT` on its `$15 WATCH` (section 5.4).
+
+### 5.4 Records
+
+During a session the device sends records. `EXT` on the session's `$15 WATCH` sets their layout:
+
+- `EXT` set: **packed** (recommended). Records follow each other with no padding.
+- `EXT` clear: **padded**. Each record starts on a `B`-byte boundary and is zero-padded to a multiple
+  of `B`: `B` = 64 if the `$15 WATCH` had `64BDATA`, else 512.
+
+Each record begins with a 4-byte header:
 
 | Tag | Record | Bytes 1–3 | Then |
 |---|---|---|---|
@@ -306,21 +368,21 @@ zero-padded to a multiple of `B`. Each begins with a 4-byte header:
 | `$04` | reply to `$17 WATCH_PUT` | status, 0, 0 | nothing |
 | `$05` | rejected | opcode received, `$83 REJECTED`, 0 | nothing |
 
-`skipped` counts skips since the watcher's previous event. The host knows each record's length from
-its own commands. No tag is `'U'` (`$55`), so records are distinguishable from response blocks.
-Packed records are faster: a short final packet completes the host read at once, where a padded
-record ends on a full packet plus a zero-length packet.
+In an event, `wid` is the watcher's ID, `b` the value that fired it, and `skipped` its skips since its
+previous event (section 5.1). The host knows each record's length from its own commands. No tag is
+`'U'` (`$55`), so records are distinguishable from response blocks.
+
+Packed records are faster: a short final packet completes the host's read at once, where a padded
+record ends on a full packet plus a zero-length packet. Median round trip of a 16-byte `$16 WATCH_GET`
+in a running game:
+
+| Command block | Padded (`B` = 64) | Packed |
+|---|---|---|
+| 512 bytes | 0.84 ms | 0.75 ms |
+| 64 bytes (`EXT`, section 5.3) | 0.27 ms | 0.25 ms |
 
 Ordering: the `$15 WATCH` response precedes all records; records never interleave; replies (`$02`–`$05`)
 come in command order; no event follows the `$02` end record.
-
-### 5.4 Short commands
-
-With `EXT`, `$16 WATCH_GET`, `$17 WATCH_PUT` and `$18 WATCH_END` use **64-byte command blocks**, as
-`VGET`/`VPUT` do. Fields keep their offsets and end at byte 63, so a short command carries at most
-14 regions. Both sizes may be mixed in a session. Median round trip of a 16-byte `$16 WATCH_GET` in a
-running game: 0.84 ms (512-byte command, padded `B` = 64), 0.75 ms (512, packed), 0.27 ms (64, padded),
-0.25 ms (64, packed).
 
 ### 5.5 `$16` WATCH_GET
 
@@ -382,7 +444,7 @@ verify an upload, without reading them back. This is sd2snes+'s `CRC` opcode (it
 | 8 | 4 | `resume_offset u32`: where the first path starts; 0 = its beginning |
 | 12 | 4 | `resume_crc u32`: the CRC register at `resume_offset`; read only when `resume_offset` is not 0 |
 | 16 | 1 | mode: 0. sd2snes+'s key mode (1) is not supported here; this firmware does not read the byte |
-| 252 | 4 | `length u32`: bytes of the first path to hash from `resume_offset`; 0 = to its end (`ext_caps` bit 0; this firmware only) |
+| 252 | 4 | `length u32`: bytes of the first path to hash from `resume_offset`; 0 = to its end (`ext_caps` bit 1) |
 | 256 | 256 | paths, absolute, each NUL-terminated; an empty one, one the block cuts, or the 16th ends the list |
 
 | Response offset | Size | Field |
@@ -411,7 +473,7 @@ The device keeps nothing between commands. The register is zlib's before the fin
 a range that starts mid-file without a prefix, send `resume_crc` = `$FFFFFFFF`; to continue from a
 prefix whose CRC the host knows, send that CRC XOR `$FFFFFFFF`. A `length` past the end of the file
 stops at the end; `size` tells the host where that is. On sd2snes+, `length` is not read and the whole
-rest of the file is hashed: send a non-zero `length` only with `ext_caps` bit 0.
+rest of the file is hashed: send a non-zero `length` only with `ext_caps` bit 1.
 
 #### `$11` STAT
 
@@ -507,8 +569,8 @@ Errors: `BAD_ARGUMENT` (`flags`), `FR_EXIST` (destination exists and bit 0 clear
 | `PUT` (file space) | write at `offset` without truncating (section 6.2) |
 | `MV` (file space) | destination is a full path; optional replace (section 6.2) |
 | `$11 STAT` | adds volume size and free space (section 6.1) |
-| `$15 WATCH` | packed records (section 5.2) |
-| `$16 WATCH_GET`, `$17 WATCH_PUT`, `$18 WATCH_END` | 64-byte command block (section 5.4) |
+| `$15 WATCH` | packed records for the session (section 5.4) |
+| `$16 WATCH_GET`, `$17 WATCH_PUT`, `$18 WATCH_END` | 64-byte command block (section 5.3) |
 
 For these, byte 5 of the response is a status code (section 9.1).
 
@@ -540,10 +602,10 @@ streaming), an `FRESULT` (save failed).
 - Paths: NUL-terminated at byte 256, same encoding as the existing file opcodes, at most 255 bytes.
 - **Region entry** (4 bytes): `size u8` (0 = 256), then `addr u24`.
   - This is `VGET`'s order, but in `VGET` size 0 marks an unused entry.
-  - Addresses are those of `GET`/`PUT` in the SNES space (`space` = 1; must not extend past
-    `$FFFFFF`).
-  - For `$16 WATCH_GET` and `$17 WATCH_PUT` only, the CMD space is also allowed (`space` = 3; must
-    not extend past `$FFFF`).
+  - Addresses are those of `GET`/`PUT` in the region's space (section 5.2): SNES (`space` = 1; must
+    not extend past `$FFFFFF`) or CMD (`space` = 3; must not extend past `$FFFF`).
+  - The space is the command's `space` for `$16 WATCH_GET` and `$17 WATCH_PUT`, and the watcher's
+    `r_space` for `$15 WATCH`.
 
 ### 9.1 Status codes
 
@@ -562,7 +624,7 @@ Hosts that only test against 0 keep working.
 
 ## 10. Example: uploading a file safely
 
-1. `INFO` + `EXT`: check the marker, find record `$01`, and check its `ext_caps` bits 0 and 1. End any open watch session with `$18 WATCH_END`.
+1. `INFO` + `EXT`: check the marker, find record `$01`, and check its `ext_caps` bits 0, 3, 5 and 6. End any open watch session with `$18 WATCH_END`.
 2. `PUT` (no `EXT`) the whole file to `/roms/.game.sfc.tmp`.
 3. If interrupted: `$11 STAT` the temporary file for its size `s`, then `PUT`+`EXT` from `offset` = `s`.
 4. `$10 CRC` the temporary file, repeating with the resume fields while `partial` is set; compare
@@ -596,7 +658,7 @@ A command received but not started when the port closes may be lost: after a `NO
 as `POWER_CYCLE`, wait about 100 ms before closing. No command sequence, complete or cut short, leaves
 the device unable to accept commands after a close and reopen; a host that loses sync just does that.
 
-With `ext_caps` bit 4, a **BREAK** (CDC `SEND_BREAK`; `tcsendbreak()`, `TIOCSBRK`/`TIOCCBRK`,
+With `ext_caps` bit 12, a **BREAK** (CDC `SEND_BREAK`; `tcsendbreak()`, `TIOCSBRK`/`TIOCCBRK`,
 pyserial `break_condition`) does the same without closing the port:
 
 - The reset happens when the break starts.
@@ -624,14 +686,14 @@ From o2's ALTTP client. Its ROM patch increments a frame counter at SNES `$70:70
 once per frame, after the frame's work. Two watchers fire on that counter: one every frame, one every
 8th frame for a larger region. Bytes are hex; regions are `size addr`.
 
-Host opens the session (`$15 WATCH`, flags `$A0` = `EXT` | `64BDATA`); 34 bytes, zero-padded to one
+Host opens the session (`$15 WATCH`, flags `$A0` = `EXT` | `64BDATA`); 38 bytes, zero-padded to one
 512-byte command block:
 
 ```
 55 53 42 41  15  01  A0      'USBA'  WATCH  space=SNES  flags=EXT|64BDATA
 02  00 03                    W=2 watchers, N=3 regions
-E0 70 0E  00 00  02          watcher 0: b_addr=$E0700E  k=0 n=0  (every frame)        R=2
-E0 70 0E  03 07  01          watcher 1: b_addr=$E0700E  k=3 n=7  (counter & 7 == 7)   R=1
+01 E0 70 0E  00 00  01 02    watcher 0: b at SNES $E0700E  k=0 n=0 (every change)        regions SNES, R=2
+01 E0 70 0E  03 07  01 01    watcher 1: b at SNES $E0700E  k=3 n=7 (b mod 8 = 7)         regions SNES, R=1
 10 F5 00 10                  watcher 0 region: $10 bytes at $F50010 (WRAM $0010)
 36 F5 01 00                  watcher 0 region: $36 bytes at $F50100 (WRAM $0100)
 FE F5 F0 00                  watcher 1 region: $FE bytes at $F5F000 (WRAM $F000)
@@ -643,7 +705,7 @@ device sends packed records only. Counter values `$2E` and `$2F` produce:
 ```
 01 00 2E 00  <$10 bytes> <$36 bytes>     event: watcher 0, b=$2E, 0 skipped
 01 00 2F 00  <$10 bytes> <$36 bytes>     event: watcher 0, b=$2F
-01 01 2F 00  <$FE bytes>                 event: watcher 1, b=$2F ($2F & 7 == 7)
+01 01 2F 00  <$FE bytes>                 event: watcher 1, b=$2F ($2F mod 8 = 7)
 ```
 
 Between events the host can read or write on demand. A short (64-byte, `EXT`) `$16 WATCH_GET` of 2

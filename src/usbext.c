@@ -43,12 +43,12 @@
 #include "usbext.h"
 
 #define UX_VERSION        (1)
-#define UX_CAPS           (0x0000001F)
 #define UX_MAX_WATCHERS   (16)
 #define UX_MAX_REGIONS    (256)
 #define UX_MAX_MULTI      (126)   /* regions per WATCH_GET / WATCH_PUT */
 #define UX_MAX_MULTI_S    (14)    /* the same, in a 64-byte command */
 #define UX_SHORT_CMD      (64)
+#define UX_WATCHER_SIZE   (8)     /* a WATCH watcher entry */
 
 /* INFO+EXT: the marker at bytes 16-23. A plain INFO has the current file
    name there, which starts with '/' or is empty. Records (tag u8, len u8,
@@ -57,7 +57,28 @@
 #define UX_INFO_MARK_AT   (16)
 #define UX_INFO_AREA1     (24)
 #define UX_INFO_AREA2     (388)
-#define UX_TAG_USBEXT     (0x01)    /* this firmware's extensions: caps, limits */
+#define UX_TAG_CAPS         (0x01)  /* ext_caps, u64 */
+#define UX_TAG_VERSION      (0x02)
+#define UX_TAG_MAX_WATCHERS (0x03)
+#define UX_TAG_MAX_REGIONS  (0x04)
+
+/* ext_caps bits (README section 4.1); 0-4 are features sd2snes+ also has */
+#define UX_CAP_CRC          (1u << 0)   /* $10 CRC */
+#define UX_CAP_CRC_LENGTH   (1u << 1)   /* $10 CRC: length at 252 */
+#define UX_CAP_CRC_KEY      (1u << 2)   /* $10 CRC: sd2snes+'s key mode (not here) */
+#define UX_CAP_FILEOFF      (1u << 3)   /* GET/PUT+EXT: offset at 248 */
+#define UX_CAP_FILELEN      (1u << 4)   /* GET+EXT: length is a maximum */
+#define UX_CAP_MV           (1u << 5)   /* MV+EXT */
+#define UX_CAP_STAT         (1u << 6)   /* $11 STAT */
+#define UX_CAP_STAT_VOLUME  (1u << 7)   /* $11 STAT+EXT */
+#define UX_CAP_TRUNCATE     (1u << 8)   /* $12 TRUNCATE */
+#define UX_CAP_SETINFO      (1u << 9)   /* $13 SETINFO */
+#define UX_CAP_SRAM         (1u << 10)  /* $14 SRAM */
+#define UX_CAP_WATCH        (1u << 11)  /* $15-$18 */
+#define UX_CAP_BREAK        (1u << 12)  /* BREAK resets command state */
+#define UX_CAPS (UX_CAP_CRC | UX_CAP_CRC_LENGTH | UX_CAP_FILEOFF | UX_CAP_FILELEN \
+               | UX_CAP_MV | UX_CAP_STAT | UX_CAP_STAT_VOLUME | UX_CAP_TRUNCATE \
+               | UX_CAP_SETINFO | UX_CAP_SRAM | UX_CAP_WATCH | UX_CAP_BREAK)
 
 /* $10 CRC, as sd2snes+ defines it (its filecrc.h) */
 #define UX_CRC_MAX        (16)    /* paths per command */
@@ -110,6 +131,8 @@ extern snes_romprops_t romprops;
 
 struct ux_watcher {
   uint32_t b_addr;
+  uint8_t  b_space;  /* SPACE_SNES or SPACE_CMD */
+  uint8_t  r_space;  /* the regions' space */
   uint32_t total;    /* bytes of region data in an event */
   uint16_t first;    /* index of the first region in ux_reg */
   uint8_t  count;
@@ -367,7 +390,7 @@ static uint32_t multi_max(const volatile uint8_t *c) {
 
 /* bytes of a WATCH command past its first block */
 static uint32_t watch_data_len(const volatile uint8_t *c) {
-  uint32_t len = 10 + 6 * (uint32_t)c[7] + 4 * (((uint32_t)c[8] << 8) | c[9]);
+  uint32_t len = 10 + UX_WATCHER_SIZE * (uint32_t)c[7] + 4 * (((uint32_t)c[8] << 8) | c[9]);
   return len > USB_BLOCK_SIZE ? len - USB_BLOCK_SIZE : 0;
 }
 
@@ -744,10 +767,16 @@ static void op_sram(void) {
  * watch sessions
  *****************************************************************************/
 
+/* a watcher's b, from its space */
+static uint8_t ux_read_b(const struct ux_watcher *w) {
+  if (w->b_space == SPACE_CMD) return snescmd_readbyte(w->b_addr);
+  return sram_readbyte(w->b_addr);
+}
+
 static void op_watch(void) {
   uint32_t W = CMD[7];
   uint32_t N = get_be(CMD + 8, 2);
-  uint32_t head = 10 + 6 * W;
+  uint32_t head = 10 + UX_WATCHER_SIZE * W;
   uint8_t status = UX_OK;
   uint32_t i;
 
@@ -771,23 +800,32 @@ static void op_watch(void) {
     for (i = 0; i < N; i++) {
       const uint8_t *p = (const uint8_t *)&ux_reg[i];
       ux_reg[i] = get_be(p, 4);
-      if (!reg_valid(ux_reg[i], SPACE_SNES)) status = UX_BAD_ARGUMENT;
     }
+    // entry: b_space, b_addr u24, k, n, r_space, R
     for (i = 0; i < W; i++) {
-      const uint8_t *e = CMD + 10 + 6 * i;
+      const uint8_t *e = CMD + 10 + UX_WATCHER_SIZE * i;
       struct ux_watcher *w = &ux_w[i];
-      uint8_t k = e[3];
-      w->b_addr = get_be(e, 3);
+      uint8_t k = e[4];
+      w->b_space = e[0];
+      w->b_addr = get_be(e + 1, 3);
       w->mask = k >= 8 ? 0xFF : (1 << k) - 1;
-      w->n = e[4];
-      w->count = e[5];
+      w->n = e[5];
+      w->r_space = e[6];
+      w->count = e[7];
       w->first = sum;
       w->skipped = 0;
       w->total = 0;
       if (k > 8 || (w->n & ~w->mask)) status = UX_BAD_ARGUMENT;
+      // a byte is a region of size 1
+      if (!reg_valid(1u << 24 | w->b_addr, w->b_space)) status = UX_BAD_ARGUMENT;
+      if (w->r_space != SPACE_SNES && w->r_space != SPACE_CMD) status = UX_BAD_ARGUMENT;
       sum += w->count;
       if (sum <= N) {
-        for (uint32_t j = 0; j < w->count; j++) w->total += reg_size(ux_reg[w->first + j]);
+        for (uint32_t j = 0; j < w->count; j++) {
+          uint32_t r = ux_reg[w->first + j];
+          if (!reg_valid(r, w->r_space)) status = UX_BAD_ARGUMENT;
+          w->total += reg_size(r);
+        }
       }
     }
     if (sum != N) status = UX_BAD_ARGUMENT;
@@ -798,7 +836,7 @@ static void op_watch(void) {
 
   ux_nw = W;
   ux_B = (CMD[6] & USBEXT_FLAG_EXT) ? 1 : (CMD[6] & FLAG_64BDATA) ? 64 : USB_BLOCK_SIZE;
-  for (i = 0; i < W; i++) ux_w[i].last = sram_readbyte(ux_w[i].b_addr);
+  for (i = 0; i < W; i++) ux_w[i].last = ux_read_b(&ux_w[i]);
   ux_tx_last = ux_clock();
   ux_tx_fill = 0;
   ux_tx_err = 0;
@@ -869,13 +907,13 @@ static void ux_fire(uint8_t wid, uint8_t b) {
   w->skipped = 0;
   for (uint32_t j = 0; j < w->count; j++) {
     uint32_t r = ux_reg[w->first + j];
-    tx_mem(SPACE_SNES, reg_addr(r), reg_size(r));
+    tx_mem(w->r_space, reg_addr(r), reg_size(r));
   }
   tx_end();
 }
 
 void usbext_poll(void) {
-  uint32_t cache_addr[UX_MAX_WATCHERS];
+  uint32_t cache_addr[UX_MAX_WATCHERS];  /* b_space << 24 | b_addr */
   uint32_t cache_time[UX_MAX_WATCHERS];
   uint8_t  cache_val[UX_MAX_WATCHERS];
   uint8_t  cached = 0, i, j;
@@ -883,15 +921,16 @@ void usbext_poll(void) {
   ux_tx_hold = 1;
   for (i = 0; i < ux_nw && ux_active; i++) {
     struct ux_watcher *w = &ux_w[i];
-    for (j = 0; j < cached && cache_addr[j] != w->b_addr; j++);
+    uint32_t key = (uint32_t)w->b_space << 24 | w->b_addr;
+    for (j = 0; j < cached && cache_addr[j] != key; j++);
     if (j == cached) {
       cached++;
-      cache_addr[j] = w->b_addr;
+      cache_addr[j] = key;
       cache_time[j] = ux_clock();
-      cache_val[j] = sram_readbyte(w->b_addr);
+      cache_val[j] = ux_read_b(w);
     } else if (ux_since(cache_time[j], UX_REREAD_MS)) {
       cache_time[j] = ux_clock();
-      cache_val[j] = sram_readbyte(w->b_addr);
+      cache_val[j] = ux_read_b(w);
     }
     uint8_t b = cache_val[j];
     if (b == w->last) continue;
@@ -930,7 +969,16 @@ int usbext_active(void) {
   return ux_active;
 }
 
-/* INFO+EXT: the marker and records, here only $01 with the extensions'
+/* rec_int writes a record holding an unsigned big-endian integer of n
+   bytes (README section 4.1) and returns where the next record goes. */
+static uint8_t *rec_int(uint8_t *rec, uint8_t tag, uint32_t v, int n) {
+  rec[0] = tag;
+  rec[1] = n;
+  put_be(rec + 2, v, n);
+  return rec + 2 + n;
+}
+
+/* INFO+EXT: the marker and records, one per value: the extensions'
    capabilities and limits (README section 4).
    Older firmware ignores EXT on INFO and sends a plain INFO, without the
    marker. */
@@ -938,13 +986,15 @@ static void op_info_ext(void) {
   uint8_t *r = rsp_begin();
   uint8_t *rec = r + UX_INFO_AREA1;
   memcpy(r + UX_INFO_MARK_AT, UX_INFO_MARK, 8);
-  // record $01; the zeroed rest of both areas ends them
-  rec[0] = UX_TAG_USBEXT;
+  // ext_caps as a u64: bits 32-63 are 0. The zeroed rest of both areas
+  // ends them.
+  rec[0] = UX_TAG_CAPS;
   rec[1] = 8;
-  put_be(rec + 2, UX_CAPS, 4);
-  rec[6] = UX_VERSION;
-  rec[7] = UX_MAX_WATCHERS;
-  put_be(rec + 8, UX_MAX_REGIONS, 2);
+  put_be(rec + 6, UX_CAPS, 4);
+  rec += 10;
+  rec = rec_int(rec, UX_TAG_VERSION, UX_VERSION, 1);
+  rec = rec_int(rec, UX_TAG_MAX_WATCHERS, UX_MAX_WATCHERS, 1);
+  rec_int(rec, UX_TAG_MAX_REGIONS, UX_MAX_REGIONS, 2);
   // as in a plain INFO
   put_be(r + 256, CONFIG_FWVER, 4);
   strncpy((char *)r + 260, CONFIG_VERSION, 64);
