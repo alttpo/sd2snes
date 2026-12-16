@@ -14,7 +14,8 @@
    Foundation, Inc., 59 Temple Place, Suite 330, Boston, MA  02111-1307  USA
 
    usbext.c: USB protocol extensions (README.USB-Extensions.md):
-             filesystem opcodes $10-$13, the EXT flag on GET/PUT/MV,
+             filesystem opcodes $10-$13 ($10 is sd2snes+'s CRC), the EXT
+             flag on GET/PUT/MV (sd2snes+'s FILEOFF on GET/PUT),
              SRAM control $14, watch sessions $15-$18.
 
    Commands are handled in main loop context, called from
@@ -26,6 +27,7 @@
 
 #include <string.h>
 #include "config.h"
+#include "version.h"
 #include "uart.h"
 #include "memory.h"
 #include "snes.h"
@@ -44,10 +46,25 @@
 #define UX_CAPS           (0x0000001F)
 #define UX_MAX_WATCHERS   (16)
 #define UX_MAX_REGIONS    (256)
-#define UX_MAX_CRC        (65536)
 #define UX_MAX_MULTI      (126)   /* regions per WATCH_GET / WATCH_PUT */
 #define UX_MAX_MULTI_S    (14)    /* the same, in a 64-byte command */
 #define UX_SHORT_CMD      (64)
+
+/* INFO+EXT: the marker at bytes 16-23. A plain INFO has the current file
+   name there, which starts with '/' or is empty. Records (tag u8, len u8,
+   payload) follow in two areas, 24-251 and 388-511; tag 0 ends an area. */
+#define UX_INFO_MARK      "USBA-EXT"
+#define UX_INFO_MARK_AT   (16)
+#define UX_INFO_AREA1     (24)
+#define UX_INFO_AREA2     (388)
+#define UX_TAG_USBEXT     (0x01)    /* this firmware's extensions: caps, limits */
+
+/* $10 CRC, as sd2snes+ defines it (its filecrc.h) */
+#define UX_CRC_MAX        (16)    /* paths per command */
+#define UX_CRC_BUDGET_MS  (100)   /* reading per command */
+#define UX_CRC_OK         (0)     /* entry status: size and CRC-32 */
+#define UX_CRC_NOFILE     (1)     /* not opened: missing, a folder, a relative path */
+#define UX_CRC_READERR    (2)     /* a read failed, or the resume offset is past the end */
 
 #define UX_OK             (0x00)
 #define UX_BAD_ARGUMENT   (0x80)
@@ -74,6 +91,7 @@
 #define OP_GET            (0x00)
 #define OP_PUT            (0x01)
 #define OP_MV             (0x07)
+#define OP_INFO           (0x0B)
 #define SPACE_FILE        (0)
 #define SPACE_SNES        (1)
 #define SPACE_CMD         (3)
@@ -372,7 +390,7 @@ int usbext_recv_cmd(const volatile uint8_t *c) {
   if (op == USBEXT_OP_WATCH) return watch_data_len(c) != 0;
   if (op == OP_PUT && c[5] == SPACE_FILE && (c[6] & USBEXT_FLAG_EXT))
     return (c[252] | c[253] | c[254] | c[255]) != 0;
-  if (op >= USBEXT_OP_STAT && op <= USBEXT_OP_WATCH_END) return 0;
+  if (op >= USBEXT_OP_CRC && op <= USBEXT_OP_WATCH_END) return 0;
   return -1;
 }
 
@@ -477,41 +495,61 @@ static void op_stat(void) {
   rsp_send(r, res);
 }
 
-static void op_crc32(FIL *fh) {
-  uint8_t *r;
-  const TCHAR *path = ux_path(256, 256);
-  uint32_t offset = get_be(CMD + 8, 4);
-  uint32_t crc = get_be(CMD + 12, 4);
+/* $10 CRC: sizes and CRC-32s of up to 16 files, about 100 ms of reading per
+   command; what is left is the host's next command. The layout is sd2snes+'s
+   (filecrc.h there); this firmware has no key mode (command byte 16 is not
+   read, entries' byte 1 stays 0). Bytes 252-255, a length for the first path
+   (0 = to its end), are this firmware's addition, under ext_caps bit 0. */
+static void op_crc(FIL *fh) {
+  uint8_t *r = rsp_begin();
+  uint32_t t0 = ux_clock();
+  uint32_t off = get_be(CMD + 8, 4);
+  uint32_t crc = off ? get_be(CMD + 12, 4) : crc32_init();
   uint32_t length = get_be(CMD + 252, 4);
-  uint8_t status = UX_OK;
-  FRESULT res;
+  const char *p = (const char *)CMD + 256, *end = (const char *)CMD + 512;
+  int n = 0, reads = 0;
 
-  if (!path || length > UX_MAX_CRC) {
-    status = UX_BAD_ARGUMENT;
-  } else if ((res = f_open(fh, path, FA_READ)) != FR_OK) {
-    status = res;
-  } else {
-    if ((uint64_t)offset + length > fh->fsize) {
-      status = UX_BAD_ARGUMENT;
-    } else if (length) {
-      // zlib's crc32(crc, data, length)
-      crc ^= 0xFFFFFFFF;
-      res = f_lseek(fh, offset);
-      while (res == FR_OK && length) {
-        UINT k = length < sizeof(file_buf) ? length : sizeof(file_buf), br = 0;
-        res = f_read(fh, file_buf, k, &br);
-        if (res == FR_OK && br != k) res = FR_INT_ERR;
-        for (UINT i = 0; res == FR_OK && i < k; i++) crc = crc32_update(crc, file_buf[i]);
-        length -= k;
+  while (n < UX_CRC_MAX) {
+    const char *z = memchr(p, 0, end - p);
+    if (!z || z == p) break;
+    // the budget, before a path is opened (a search of a large folder costs time too)
+    if (n && ux_since(t0, UX_CRC_BUDGET_MS)) break;
+    uint8_t *e = r + 16 + 12 * n;
+    uint8_t st = UX_CRC_NOFILE;
+    if (*p == '/' && f_open(fh, p, FA_READ) == FR_OK) {
+      uint32_t size = fh->fsize, stop = size;
+      if (!n && length && length < size - off) stop = off + length;
+      st = off > size || (off && f_lseek(fh, off) != FR_OK) ? UX_CRC_READERR : UX_CRC_OK;
+      while (st == UX_CRC_OK && off < stop) {
+        // the budget, after the first read: this file goes on in the next command
+        if (reads && ux_since(t0, UX_CRC_BUDGET_MS)) {
+          r[7] = 1;
+          put_be(r + 8, off, 4);
+          put_be(r + 12, crc, 4);
+          break;
+        }
+        UINT want = stop - off < sizeof(file_buf) ? (UINT)(stop - off) : sizeof(file_buf), got = 0;
+        if (f_read(fh, file_buf, want, &got) != FR_OK || got != want) st = UX_CRC_READERR;
+        for (UINT i = 0; i < got; i++) crc = crc32_update(crc, file_buf[i]);
+        off += got;
+        reads++;
       }
-      crc ^= 0xFFFFFFFF;
-      status = res;
+      f_close(fh);
+      if (r[7]) break;
+      if (st == UX_CRC_OK) {
+        put_be(e + 4, size, 4);
+        put_be(e + 8, crc32_finalize(crc), 4);
+      }
     }
-    f_close(fh);
+    e[0] = st;
+    n++;
+    p = z + 1;
+    // a resume offset and a length are the first path's alone
+    off = 0;
+    crc = crc32_init();
   }
-  r = rsp_begin();
-  if (status == UX_OK) put_be(r + 6, crc, 4);
-  rsp_send(r, status);
+  r[6] = n;
+  rsp_send(r, UX_OK);
 }
 
 static void op_truncate(FIL *fh) {
@@ -563,7 +601,7 @@ static void op_setinfo(void) {
 /* GET+EXT: set up the legacy GET data phase at an offset */
 static int op_get_ext(FIL *fh, struct usbext_xfer *x) {
   const TCHAR *path = ux_path(256, 256);
-  uint32_t offset = get_be(CMD + 8, 4);
+  uint32_t offset = get_be(CMD + USBEXT_FILEOFF_AT, 4);
   uint32_t length = get_be(CMD + 252, 4);
   uint32_t n = 0;
   uint8_t status;
@@ -574,7 +612,7 @@ static int op_get_ext(FIL *fh, struct usbext_xfer *x) {
   } else if ((res = f_open(fh, path, FA_READ)) != FR_OK) {
     status = res;
   } else if (offset > fh->fsize) {
-    status = UX_BAD_ARGUMENT;
+    status = FR_INVALID_PARAMETER;   /* as sd2snes+ */
   } else {
     status = UX_OK;
     n = fh->fsize - offset;
@@ -596,7 +634,7 @@ static int op_get_ext(FIL *fh, struct usbext_xfer *x) {
 static void op_put_ext(FIL *fh) {
   FILINFO fi;
   const TCHAR *path = ux_path(256, 256);
-  uint32_t offset = get_be(CMD + 8, 4);
+  uint32_t offset = get_be(CMD + USBEXT_FILEOFF_AT, 4);
   uint32_t size = get_be(CMD + 252, 4);
   uint8_t status = UX_OK;
   FRESULT res;
@@ -614,7 +652,7 @@ static void op_put_ext(FIL *fh) {
       res = FR_DENIED;
     }
     if (res != FR_OK) status = res;
-    else if (offset > fi.fsize) status = UX_BAD_ARGUMENT;
+    else if (offset > fi.fsize) status = FR_INVALID_PARAMETER;   /* as sd2snes+ */
     else if ((res = f_open(fh, path, FA_WRITE | FA_OPEN_ALWAYS)) != FR_OK) status = res;
     else if ((res = f_lseek(fh, offset)) != FR_OK) {
       status = res;
@@ -892,6 +930,28 @@ int usbext_active(void) {
   return ux_active;
 }
 
+/* INFO+EXT: the marker and records, here only $01 with the extensions'
+   capabilities and limits (README section 4).
+   Older firmware ignores EXT on INFO and sends a plain INFO, without the
+   marker. */
+static void op_info_ext(void) {
+  uint8_t *r = rsp_begin();
+  uint8_t *rec = r + UX_INFO_AREA1;
+  memcpy(r + UX_INFO_MARK_AT, UX_INFO_MARK, 8);
+  // record $01; the zeroed rest of both areas ends them
+  rec[0] = UX_TAG_USBEXT;
+  rec[1] = 8;
+  put_be(rec + 2, UX_CAPS, 4);
+  rec[6] = UX_VERSION;
+  rec[7] = UX_MAX_WATCHERS;
+  put_be(rec + 8, UX_MAX_REGIONS, 2);
+  // as in a plain INFO
+  put_be(r + 256, CONFIG_FWVER, 4);
+  strncpy((char *)r + 260, CONFIG_VERSION, 64);
+  strncpy((char *)r + 324, DEVICE_NAME, 64);
+  rsp_send(r, UX_OK);
+}
+
 void usbext_close(void) {
   ux_active = 0;
   ux_closed = 1;
@@ -906,6 +966,10 @@ int usbext_cmd(FIL *fh, struct usbext_xfer *x) {
     ux_session_cmd();
     return USBEXT_DONE;
   }
+  if (op == OP_INFO && (flags & USBEXT_FLAG_EXT)) {
+    op_info_ext();
+    return USBEXT_DONE;
+  }
   if (space == SPACE_FILE && (flags & USBEXT_FLAG_EXT)) {
     switch (op) {
     case OP_GET: return op_get_ext(fh, x);
@@ -915,8 +979,8 @@ int usbext_cmd(FIL *fh, struct usbext_xfer *x) {
     }
   }
   switch (op) {
+  case USBEXT_OP_CRC:       op_crc(fh); break;
   case USBEXT_OP_STAT:      op_stat(); break;
-  case USBEXT_OP_CRC32:     op_crc32(fh); break;
   case USBEXT_OP_TRUNCATE:  op_truncate(fh); break;
   case USBEXT_OP_SETINFO:   op_setinfo(); break;
   case USBEXT_OP_SRAM:      op_sram(); break;
@@ -931,13 +995,4 @@ int usbext_cmd(FIL *fh, struct usbext_xfer *x) {
     return USBEXT_NONE;
   }
   return USBEXT_DONE;
-}
-
-void usbext_info(volatile uint8_t *rsp) {
-  uint8_t *r = (uint8_t *)rsp;
-  put_be(r + 12, UX_CAPS, 4);
-  r[388] = UX_VERSION;
-  r[389] = UX_MAX_WATCHERS;
-  put_be(r + 390, UX_MAX_REGIONS, 2);
-  put_be(r + 392, UX_MAX_CRC, 4);
 }

@@ -130,8 +130,8 @@ enum usbint_server_stream_state_e { FOREACH_SERVER_STREAM_STATE(GENERATE_ENUM) }
                                                 \
   OP(USBINT_SERVER_OPCODE_RESPONSE)             \
                                                 \
+  OP(USBINT_SERVER_OPCODE_CRC)                  \
   OP(USBINT_SERVER_OPCODE_STAT)                 \
-  OP(USBINT_SERVER_OPCODE_CRC32)                \
   OP(USBINT_SERVER_OPCODE_TRUNCATE)             \
   OP(USBINT_SERVER_OPCODE_SETINFO)              \
   OP(USBINT_SERVER_OPCODE_SRAM)                 \
@@ -917,9 +917,6 @@ int usbint_handler_cmd(void) {
         if(CFG.enable_ingame_savestate && CFG.enable_ingame_hook) current_cfg |= USBINT_SYSCFG_SAVESTATES;
         send_buffer[send_buffer_index][10] =  current_cfg       & 0xFF;
         send_buffer[send_buffer_index][11] = (current_cfg >> 8) & 0xFF;
-
-        // protocol extensions: capabilities and limits
-        usbext_info(send_buffer[send_buffer_index]);
 
         // capabilities
         // TODO v1.11.2+

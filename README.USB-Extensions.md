@@ -5,7 +5,7 @@ an FXPAK Pro (Mk.III); the STM32 build compiles but is untested.
 
 Additions to the `USBA` command protocol (`src/usbinterface.c`):
 
-- **Filesystem opcodes** `$10 STAT`, `$11 CRC32`, `$12 TRUNCATE`, `$13 SETINFO`, and the `EXT` flag
+- **Filesystem opcodes** `$10 CRC`, `$11 STAT`, `$12 TRUNCATE`, `$13 SETINFO`, and the `EXT` flag
   (`$20`) on file-space `GET`, `PUT` and `MV`: ranged reads and writes, move to another folder with
   optional replace.
 - **SRAM control** `$14 SRAM`: auto-save override and save on request.
@@ -14,7 +14,12 @@ Additions to the `USBA` command protocol (`src/usbinterface.c`):
   serves many-region reads and writes with 64-byte commands and unpadded replies.
 - **Recovery**: closing the port, a USB reset or a BREAK resets all command state (section 11.1).
 
-Existing opcodes behave as before. Hosts detect support from `INFO` (section 4).
+Existing opcodes behave as before. Hosts detect support with `INFO` and the `EXT` flag (section 4).
+
+**Shared with sd2snes+.** `$10 CRC` and `EXT` on file-space `GET`/`PUT` are sd2snes+'s `CRC` opcode
+and `FILEOFF` flag, with the same command and response layouts, so hosts of either firmware work with
+both. This firmware adds an optional length to `$10 CRC` (bytes 252–255, which sd2snes+ does not read)
+and has no key mode.
 
 ## 1. Motivations
 
@@ -24,7 +29,7 @@ Existing opcodes behave as before. Hosts detect support from `INFO` (section 4).
 - **Many scattered regions.** `VGET`/`VPUT` carry at most 8 regions of 255 bytes; `$16 WATCH_GET` and
   `$17 WATCH_PUT` carry up to 126 regions of 256 bytes.
 - **File details.**
-  - `$10 STAT` gives one file's or folder's size, modification date and time, and attributes,
+  - `$11 STAT` gives one file's or folder's size, modification date and time, and attributes,
     without listing its parent folder. (`LS` with its flag byte, new in v1.12.0, gives the same
     details for every entry of a folder.)
   - With `EXT` it also reports the card's size and free space, so a host can check an upload fits.
@@ -72,7 +77,7 @@ path, and the menu, game and MSU-1 loops are unchanged except as listed.
 **Protocol extensions** (commit "Add USB protocol extensions"):
 
 - **`src/usbext.c`, `src/usbext.h`** (new):
-  - Opcodes `$10 STAT` to `$18 WATCH_END`, the `EXT` branches, the `INFO` fields, and the watch
+  - Opcodes `$10 CRC` to `$18 WATCH_END`, the `EXT` branches, the `INFO`+`EXT` reply, and the watch
     session (watcher state, evaluation, records)
   - Records go out from the main loop through `send_buffer` and `CDC_block_send`, like responses
   - The data phases of `$15 WATCH`, `$17 WATCH_PUT` and `PUT`+`EXT` go to `usbext.c`
@@ -80,7 +85,7 @@ path, and the menu, game and MSU-1 loops are unchanged except as listed.
 - **`src/usbinterface.c`**:
   - New opcodes and the `EXT` flag in the opcode list
   - A call into `usbext.c` at the top of `usbint_handler_cmd`:
-    - It takes opcodes `$10 STAT` and up, file-space `GET`/`PUT`/`MV` with `EXT`, and every command
+    - It takes opcodes `$10 CRC` and up, file-space `GET`/`PUT`/`MV` with `EXT`, and every command
       while a session is open
     - Anything else falls through to the existing code
   - A watch session state serviced from `usbint_handler`, not counted by `usbint_server_busy()`, so
@@ -103,7 +108,6 @@ path, and the menu, game and MSU-1 loops are unchanged except as listed.
     - A `GET` block the IRQ could set up just before the reset is discarded (it blocked every later
       reply)
   - 64-byte command blocks for `$16 WATCH_GET`, `$17 WATCH_PUT` and `$18 WATCH_END` with `EXT`
-  - The `INFO` fields of section 4
 - **`src/cfg.c`, `src/snes.c`, `src/msu1.c`**: the auto-save override, and resetting the auto-save
   baseline after a requested save.
 - **`src/usbuser.c`**: `USB_Configure_Event` calls `usbint_bus_reset()`.
@@ -143,22 +147,73 @@ path, and the menu, game and MSU-1 loops are unchanged except as listed.
 - Mk.III: `sram_readblock` and `spi_rx_byte` are aligned to 16 bytes so their busy-wait loops do not
   straddle flash accelerator lines (about 67 ns per byte slower when they do, depending on layout).
 
-## 4. Detection and limits (`INFO`)
+## 4. Detection and limits (`INFO` + `EXT`)
 
-`INFO` gains these fields, in bytes that were 0:
+A plain `INFO` is unchanged. `INFO` with the `EXT` flag gets a different response block instead: a
+marker, then **records** that say what the firmware supports. Upstream firmware and sd2snes+ ignore
+`EXT` on `INFO` and send a plain `INFO`. A plain `INFO` has the current file name at byte 16, which
+starts with `/` or is empty, so it never holds the marker.
+
+To detect support, send `INFO` with flags `$20` (`EXT`) and any `space`. If bytes 16–23 are the ASCII
+marker `USBA-EXT`, read the records. Otherwise the reply is a plain `INFO`, and the firmware has none
+of the extensions and no records.
 
 | Offset | Size | Field |
 |---|---|---|
-| 12 | 4 | `ext_caps u32`: capability bits (below) |
-| 388 | 1 | `ext_version u8`: 1 |
-| 389 | 1 | `max_watchers u8`: watchers per session (16) |
-| 390 | 2 | `max_regions u16`: regions per session, all watchers together (256) |
-| 392 | 4 | `max_crc u32`: most bytes per `$11 CRC32` request (65536) |
-| 396 | 4 | reserved, 0 |
+| 0 | 4 | `'USBA'` |
+| 4 | 1 | `$0F` (response) |
+| 5 | 1 | status: `OK` |
+| 6 | 10 | reserved, 0 |
+| 16 | 8 | marker: ASCII `USBA-EXT` |
+| 24 | 228 | record area 1 |
+| 252 | 4 | size: 0 (no data blocks) |
+| 256 | 4 | firmware version magic, as in a plain `INFO` |
+| 260 | 64 | firmware version string, as in a plain `INFO` |
+| 324 | 64 | device name, as in a plain `INFO` |
+| 388 | 124 | record area 2 |
+
+Like any other opcode, `INFO` is rejected during a watch session (section 5.7). A session ends when
+the port closes, so a host that detects support right after opening the port is never in one.
+
+### 4.1 Records
+
+Each record is a `tag u8`, a `len u8` (payload bytes, 0–255), then the payload. Firmware fills area 1
+first and continues in area 2. A host reads them the same way:
+
+- Start at the beginning of area 1.
+- Tag `$00` ends the area; the rest of it is 0. Continue with area 2, then stop.
+- A record never crosses the end of its area. If the `len` byte or the payload would run past it,
+  ignore that record and the rest of the area.
+- Skip records with tags you do not know, by `len`.
+- A record's payload may grow in a later version: read the fields you know and skip the rest of
+  `len`. A record shorter than the fields you need is unusable: treat it as absent.
+- Do not depend on record order. A tag appears at most once.
+
+| Tag | Record |
+|---|---|
+| `$00` | end of area |
+| `$01` | USB extensions (this document), below |
+| `$02`–`$FE` | free: given out in this table, one per feature or firmware fork that asks for one |
+| `$FF` | reserved |
+
+A firmware fork that wants to report its own information (counters, capabilities of its own
+commands) asks for a tag, which is added to this table with a pointer to the fork's description of
+the payload. Hosts read only the tags they know, so records from forks never disturb others.
+
+`$01` USB extensions, `len` ≥ 8:
+
+| Payload offset | Size | Field |
+|---|---|---|
+| 0 | 4 | `ext_caps u32`: capability bits (below) |
+| 4 | 1 | `ext_version u8`: 1 |
+| 5 | 1 | `max_watchers u8`: watchers per session (16) |
+| 6 | 2 | `max_regions u16`: regions per session, all watchers together (256) |
+
+This firmware sends `$01` at byte 24 (`01 08`, then the payload) and nothing else.
 
 | `ext_caps` bit | Feature |
 |---|---|
-| 0 | `$10 STAT`, `$11 CRC32`, `$12 TRUNCATE`, `$13 SETINFO` (section 6.1) |
+| 0 | `$10 CRC` with its length, `$11 STAT`, `$12 TRUNCATE`, `$13 SETINFO` (section 6.1) |
 | 1 | `EXT` on file-space `GET`, `PUT`, `MV` (section 6.2) |
 | 2 | `$14 SRAM` (section 8) |
 | 3 | Watch sessions, `$15 WATCH` to `$18 WATCH_END` (section 5) |
@@ -317,7 +372,48 @@ All with `space` = 0 and the path at byte 256. `NORESP` must not be set.
 
 One 512-byte command; the result is in the response block, whose size field is 0. No data phase.
 
-#### `$10` STAT
+#### `$10` CRC
+
+The sizes and CRC-32s of up to 16 files, so a host can tell which files the card already has, or
+verify an upload, without reading them back. This is sd2snes+'s `CRC` opcode (its `src/filecrc.h`).
+
+| Command offset | Size | Field |
+|---|---|---|
+| 8 | 4 | `resume_offset u32`: where the first path starts; 0 = its beginning |
+| 12 | 4 | `resume_crc u32`: the CRC register at `resume_offset`; read only when `resume_offset` is not 0 |
+| 16 | 1 | mode: 0. sd2snes+'s key mode (1) is not supported here; this firmware does not read the byte |
+| 252 | 4 | `length u32`: bytes of the first path to hash from `resume_offset`; 0 = to its end (`ext_caps` bit 0; this firmware only) |
+| 256 | 256 | paths, absolute, each NUL-terminated; an empty one, one the block cuts, or the 16th ends the list |
+
+| Response offset | Size | Field |
+|---|---|---|
+| 5 | 1 | status: always `OK` here; on sd2snes+, 2 = not now (only its menu serves `CRC`) |
+| 6 | 1 | `done u8`: paths finished, counting from the first |
+| 7 | 1 | `partial u8`: 1 = the next path was started and not finished |
+| 8 | 4 | with `partial`: its `resume_offset` |
+| 12 | 4 | with `partial`: its `resume_crc` |
+| 16 + 12`i` | 12 | path `i`'s entry, for `i` < `done` |
+
+| Entry offset | Size | Field |
+|---|---|---|
+| 0 | 1 | 0 = hashed; 1 = not opened (missing, a folder, a relative path); 2 = a read failed, or `resume_offset` is past the end |
+| 1 | 3 | 0 (sd2snes+'s key mode sets byte 1) |
+| 4 | 4 | `size u32`: the file's size |
+| 8 | 4 | `crc u32`: zlib's `crc32()` of the bytes hashed |
+
+A command reads for about 100 ms. Whatever is left is the host's next command:
+
+- If `partial` is 0, send the paths after the first `done` again.
+- If `partial` is 1, send them starting with the unfinished path, with the returned `resume_offset`
+  and `resume_crc`. When a `length` was given, reduce it by the bytes already hashed.
+
+The device keeps nothing between commands. The register is zlib's before the final inversion: to hash
+a range that starts mid-file without a prefix, send `resume_crc` = `$FFFFFFFF`; to continue from a
+prefix whose CRC the host knows, send that CRC XOR `$FFFFFFFF`. A `length` past the end of the file
+stops at the end; `size` tells the host where that is. On sd2snes+, `length` is not read and the whole
+rest of the file is hashed: send a non-zero `length` only with `ext_caps` bit 0.
+
+#### `$11` STAT
 
 | Response offset | Size | Field |
 |---|---|---|
@@ -333,19 +429,6 @@ Dates and times are local, per the FXPAK clock. For `/`, `attr` is `$10` (folder
 are 0. The first `EXT` request after mount can take seconds.
 
 Errors: `FR_NO_FILE`, `FR_NO_PATH`, `FR_INVALID_NAME`, `FR_NOT_READY`, `BAD_ARGUMENT` (path not NUL-terminated).
-
-#### `$11` CRC32
-
-| Command offset | Size | Field |
-|---|---|---|
-| 8 | 4 | `offset u32` |
-| 12 | 4 | `crc_in u32` |
-| 252 | 4 | `length u32`, at most `max_crc` |
-
-Response: `crc u32` at offset 6, equal to zlib's `crc32(crc_in, data, length)`. Chain requests by
-passing each result as the next `crc_in`; start with 0. `length` 0 returns `crc_in`.
-
-Errors: `BAD_ARGUMENT` (`length` > `max_crc`, or past end of file), `FR_NO_FILE` (also a folder), other `FRESULT`s.
 
 #### `$12` TRUNCATE
 
@@ -372,27 +455,30 @@ other `FRESULT`s.
 
 | Command offset | Size | Field |
 |---|---|---|
-| 8 | 4 | `offset u32` |
+| 248 | 4 | `offset u32` |
 | 252 | 4 | `length u32`; 0 = to end of file |
 
 The response size is min(`length`, file size − `offset`), sent as for `GET`; none on error or size 0.
+This is sd2snes+'s `FILEOFF` (`NB_CAP3_FILEOFF`, with `NB_CAP3_FILELEN` for `length`).
 
-Errors: `BAD_ARGUMENT` (`offset` > file size), `FR_NO_FILE` (also a folder), other `FRESULT`s.
+Errors: `FR_INVALID_PARAMETER` (`offset` > file size), `FR_NO_FILE` (also a folder), other `FRESULT`s;
+`BAD_ARGUMENT` (path not NUL-terminated).
 
 #### `PUT` + `EXT`: write part of a file
 
 | Command offset | Size | Field |
 |---|---|---|
-| 8 | 4 | `offset u32`, at most the current size (0 for a new file) |
+| 248 | 4 | `offset u32`, at most the current size (0 for a new file) |
 | 252 | 4 | `size u32`: data bytes that follow |
 
 Opens without truncating (creates if missing) and writes at `offset`, extending the file as needed.
 No gaps are allowed, since FAT would fill them with stale card contents. As for `PUT`, the response
 precedes the data phase and the host always sends the data; after an error it is discarded. SD errors
 during the data phase (full card) cannot be reported: the device stops writing. Verify with
-`$10 STAT` and `$11 CRC32`.
+`$11 STAT` and `$10 CRC`. This is sd2snes+'s `FILEOFF` on `PUT`.
 
-Errors: `BAD_ARGUMENT` (`offset` > size), `FR_DENIED` (read-only or a folder), other `FRESULT`s.
+Errors: `FR_INVALID_PARAMETER` (`offset` > size), `FR_DENIED` (read-only or a folder), other
+`FRESULT`s; `BAD_ARGUMENT` (path not NUL-terminated).
 
 #### `MV` + `EXT`: move or rename
 
@@ -411,14 +497,16 @@ Errors: `BAD_ARGUMENT` (`flags`), `FR_EXIST` (destination exists and bit 0 clear
 
 ## 7. The `EXT` flag
 
-`EXT` is flag `$20`, previously unused. Without it every opcode behaves as before.
+`EXT` is flag `$20`, previously unused upstream; on file-space `GET` and `PUT` it is sd2snes+'s
+`FILEOFF`. Without it every opcode behaves as before.
 
 | Opcode | Effect of `EXT` |
 |---|---|
+| `INFO` | a marker and records (the extensions' capabilities and limits) instead of a plain `INFO` (section 4) |
 | `GET` (file space) | read from `offset` (section 6.2) |
 | `PUT` (file space) | write at `offset` without truncating (section 6.2) |
 | `MV` (file space) | destination is a full path; optional replace (section 6.2) |
-| `$10 STAT` | adds volume size and free space (section 6.1) |
+| `$11 STAT` | adds volume size and free space (section 6.1) |
 | `$15 WATCH` | packed records (section 5.2) |
 | `$16 WATCH_GET`, `$17 WATCH_PUT`, `$18 WATCH_END` | 64-byte command block (section 5.4) |
 
@@ -474,11 +562,11 @@ Hosts that only test against 0 keep working.
 
 ## 10. Example: uploading a file safely
 
-1. `INFO`: check `ext_caps` bits 0 and 1. End any open watch session with `$18 WATCH_END`.
+1. `INFO` + `EXT`: check the marker, find record `$01`, and check its `ext_caps` bits 0 and 1. End any open watch session with `$18 WATCH_END`.
 2. `PUT` (no `EXT`) the whole file to `/roms/.game.sfc.tmp`.
-3. If interrupted: `$10 STAT` the temporary file for its size `s`, then `PUT`+`EXT` from `offset` = `s`.
-4. `$11 CRC32` the temporary file in pieces of up to `max_crc` bytes, chaining `crc_in`; compare with
-   the host's CRC.
+3. If interrupted: `$11 STAT` the temporary file for its size `s`, then `PUT`+`EXT` from `offset` = `s`.
+4. `$10 CRC` the temporary file, repeating with the resume fields while `partial` is set; compare
+   with the host's CRC.
 5. Optionally `$13 SETINFO` to copy the host file's modification time.
 6. `MV`+`EXT` with bit 0 set, from `/roms/.game.sfc.tmp` to `/roms/game.sfc`.
 7. Reopen a watch session if needed.
@@ -488,8 +576,8 @@ Hosts that only test against 0 keep working.
 - All new opcodes run in the main loop, as existing ones do. While one runs:
   - The game loop does not service the reset button, auto-save or MSU-1 buffering
   - Watches skip frames (counted)
-- Long operations: the first `$10 STAT`+`EXT` after mount (FatFs counts free clusters; can take
-  seconds), `$11 CRC32` (up to `max_crc` bytes from the card), `$14 SRAM` mode 3 (an SRAM save, about
+- Long operations: the first `$11 STAT`+`EXT` after mount (FatFs counts free clusters; can take
+  seconds), `$10 CRC` (about 100 ms of card reads), `$14 SRAM` mode 3 (an SRAM save, about
   100 ms), and `PUT`+`EXT` (SD writes).
 - While MSU-1 streams from the card, file opcodes may return `BUSY`.
 - Writing a running game's save file has no effect:

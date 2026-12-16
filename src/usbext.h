@@ -23,8 +23,8 @@
 #include <stdint.h>
 #include "ff.h"
 
-#define USBEXT_OP_STAT        (0x10)
-#define USBEXT_OP_CRC32       (0x11)
+#define USBEXT_OP_CRC         (0x10)  /* the sd2snes+ CRC opcode (filecrc.h there) */
+#define USBEXT_OP_STAT        (0x11)
 #define USBEXT_OP_TRUNCATE    (0x12)
 #define USBEXT_OP_SETINFO     (0x13)
 #define USBEXT_OP_SRAM        (0x14)
@@ -33,7 +33,8 @@
 #define USBEXT_OP_WATCH_PUT   (0x17)
 #define USBEXT_OP_WATCH_END   (0x18)
 
-#define USBEXT_FLAG_EXT       (0x20)
+#define USBEXT_FLAG_EXT       (0x20)  /* sd2snes+ FILEOFF on file-space GET/PUT */
+#define USBEXT_FILEOFF_AT     (248)   /* GET/PUT+EXT offset, U32BE (sd2snes+ NB_USB_FILEOFF_AT) */
 
 /* a GET+EXT data phase for the legacy GET path */
 struct usbext_xfer {
@@ -65,7 +66,5 @@ int usbext_active(void);
 void usbext_poll(void);
 /* the USB port was closed */
 void usbext_close(void);
-/* fill the INFO response's extension fields */
-void usbext_info(volatile uint8_t *rsp);
 
 #endif
